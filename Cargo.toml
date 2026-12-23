@@ -1,0 +1,29 @@
+[package]
+name = "zheye"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "折页桌面工具集"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+directories = "6"
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "default_fonts", "system_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "tiff"] }
+ring = "0.17.14"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
+tempfile = "3"
+unicode-segmentation = "1"
+url = "2"
+zeroize = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+global-hotkey = "0.8"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
+tray-icon = { version = "0.27", default-features = false }
+
+[build-dependencies]
+cc = "1"

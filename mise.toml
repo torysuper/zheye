@@ -1,0 +1,6 @@
+[tools]
+rust = "1.97.1"
+
+[tasks.macos-app]
+description = "Build and sign a local macOS app bundle"
+run = "/bin/sh packaging/bundle-macos.sh"
