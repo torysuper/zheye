@@ -40,6 +40,8 @@ struct TabPress {
 }
 
 pub struct App {
+    #[cfg(windows)]
+    panel: crate::win::Panel,
     clipboard: Clipboard,
     desktop: Desktop,
     worker: Worker,
@@ -113,6 +115,8 @@ impl App {
         let credentials = crate::credentials::Credentials::new(&root);
         let worker = Worker::start(root, ctx.clone())?;
         Ok(Self {
+            #[cfg(windows)]
+            panel: crate::win::Panel::default(),
             clipboard: Clipboard::new(),
             desktop,
             worker,
@@ -233,6 +237,8 @@ impl App {
         self.once_focused = false;
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(visible));
         if visible {
+            #[cfg(windows)]
+            self.panel.show(self.settings_open);
             self.opened = Instant::now();
             if !self.panel_pinned && self.search.is_empty() {
                 self.selection = self.entries.first().map(|entry| entry.id);
@@ -250,6 +256,8 @@ impl App {
     }
 
     fn dock(&self, ctx: &Context) {
+        #[cfg(windows)]
+        self.panel.dock(ctx.zoom_factor());
         if let Some(screen) = desktop::cursor_screen() {
             let work = screen.work;
             ctx.send_viewport_cmd_to(
@@ -510,6 +518,10 @@ impl App {
     fn process(&mut self, ctx: &Context) {
         if !self.placed {
             self.placed = true;
+            #[cfg(windows)]
+            if std::env::args_os().any(|arg| arg == "--background") {
+                self.visibility(ctx, false);
+            }
             self.dock(ctx);
         }
         while let Ok(event) = self.native.events.try_recv() {
@@ -542,6 +554,10 @@ impl App {
                                 ["剪贴板历史", "屏幕截图", "隐藏/显示所有钉图"][index]
                             ));
                         }
+                    }
+                    #[cfg(windows)]
+                    if !self.desktop.issues.is_empty() {
+                        self.notice = self.desktop.issues.join(" · ");
                     }
                     self.native.set_appearance(config.appearance);
                     self.native.set_color_theme(config.color_theme);
@@ -599,6 +615,22 @@ impl App {
                 }
                 Event::Page { .. } => {}
                 Event::Changed => self.refresh(false),
+                #[cfg(windows)]
+                Event::Paste(snapshot, opened) => {
+                    if self.visible && self.opened == opened {
+                        match self.clipboard.write(&snapshot) {
+                            Ok(()) if self.panel.paste() => {
+                                self.notice.clear();
+                                if !self.panel_pinned {
+                                    self.visibility(ctx, false);
+                                }
+                            }
+                            Ok(()) => self.notice = "已复制，无法自动粘贴，请在原窗口按 Ctrl+V".into(),
+                            Err(error) => self.notice = error.to_string(),
+                        }
+                    }
+                    self.refresh(false);
+                }
                 Event::Restore(snapshot) => {
                     self.apply_clipboard(ctx, &snapshot);
                     self.refresh(false);
@@ -750,7 +782,11 @@ impl App {
                             0.95,
                         );
                         if !active_search {
-                            box_resp.on_hover_text("直接打字或 ⌘F 搜索");
+                            box_resp.on_hover_text(if cfg!(windows) {
+                                "直接打字或 Ctrl+F 搜索"
+                            } else {
+                                "直接打字或 ⌘F 搜索"
+                            });
                         }
                         let clear_w = if active_search && !self.search.is_empty() {
                             22.0
@@ -856,6 +892,7 @@ impl App {
                                 };
                                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
                             }
+                            #[cfg(not(windows))]
                             if icons::button(
                                 ui,
                                 "capture",
@@ -939,15 +976,17 @@ impl App {
                     ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
                 }
                 ui.add_space(49.0);
-                let nav_width = 406.0;
+                let nav_width = if cfg!(windows) { 190.0 } else { 406.0 };
                 let left = ((ui.available_width() - nav_width) / 2.0).max(0.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 26.0;
                     ui.add_space(left);
                     for (index, title, icon) in [
                         (0, "剪贴板", "stack"),
+                        #[cfg(not(windows))]
                         (2, "截图", "capture"),
                         (1, "快捷键", "keyboard"),
+                        #[cfg(not(windows))]
                         (3, "AI", "assistant"),
                     ] {
                         if preference_tab(ui, title, icon, self.settings_tab == index).clicked() {
@@ -1079,6 +1118,12 @@ impl App {
             ui.separator();
             let login_status = self.login_status;
             let mut login_enabled = login_status == 1;
+            #[cfg(windows)]
+            let login_hint = match login_status {
+                3 => "无法设置登录项，请检查安装路径或其他折页版本。",
+                _ => "登录 Windows 后在系统托盘中启动折页。",
+            };
+            #[cfg(not(windows))]
             let login_hint = match login_status {
                 1 => "已启用，登录 macOS 时自动打开折页。",
                 2 => "请在系统设置「登录项」中允许折页。",
@@ -1091,11 +1136,15 @@ impl App {
                     toggle(ui, &mut login_enabled, "登录时启动");
                 });
                 if login_enabled != before {
-                    let _ = self.native.set_launch_at_login(login_enabled);
+                    if !self.native.set_launch_at_login(login_enabled) && cfg!(windows) {
+                        self.clipboard_notice = Some("无法更新 Windows 登录项".into());
+                    }
                     self.login_status = self.native.launch_at_login_status();
                 }
             });
+            #[cfg(not(windows))]
             ui.separator();
+            #[cfg(not(windows))]
             setting_row(
                 ui,
                 "在 Dock 中显示图标",
@@ -1104,7 +1153,9 @@ impl App {
                     toggle(ui, &mut config.show_dock_icon, "在 Dock 中显示图标");
                 },
             );
+            #[cfg(not(windows))]
             ui.separator();
+            #[cfg(not(windows))]
             setting_row(
                 ui,
                 "配置备份",
@@ -1282,12 +1333,21 @@ impl App {
     fn shortcut_preferences(&mut self, ui: &mut Ui) {
         preference_box(ui, |ui| {
             self.shortcut_row(ui, 0, "呼出剪贴板历史", "Alt+Shift+V");
+            #[cfg(not(windows))]
             ui.separator();
+            #[cfg(not(windows))]
             self.shortcut_row(ui, 1, "开始截图", "Alt+Shift+S");
+            #[cfg(not(windows))]
             ui.separator();
+            #[cfg(not(windows))]
             self.shortcut_row(ui, 2, "隐藏/显示所有钉图", "");
         });
         ui.add_space(12.0);
+        #[cfg(windows)]
+        preference_box(ui, |ui| {
+            compact_setting_row(ui, "剪贴板选卡", "双击粘贴到原窗口，回车或 Ctrl+1–9 复制", |_| {});
+        });
+        #[cfg(not(windows))]
         preference_box(ui, |ui| {
             compact_setting_row(
                 ui,
@@ -1319,6 +1379,9 @@ impl App {
     }
 
     fn shortcut_label(&self, index: usize) -> String {
+        #[cfg(windows)]
+        return self.config.shortcuts[index].replace("Super+", "Win+");
+        #[cfg(not(windows))]
         self.config.shortcuts[index]
             .replace("Ctrl+", "⌃")
             .replace("Alt+", "⌥")
@@ -1735,6 +1798,7 @@ impl App {
         let count = self.entries.len();
         let mut copy = None;
         let mut favorite = None;
+        #[cfg(not(windows))]
         let mut pin = None;
         let mut assistant = None;
         let mut show_next = false;
@@ -1809,6 +1873,7 @@ impl App {
                         if response.favorite.clicked() {
                             favorite = Some((entry.id, !entry.favorite));
                         }
+                        #[cfg(not(windows))]
                         if response.pin.clicked() {
                             pin = Some(entry.id);
                         }
@@ -1823,11 +1888,15 @@ impl App {
             self.send(Job::Favorite(id, enabled));
         }
         if let Some(id) = copy {
+            #[cfg(windows)]
+            self.send(Job::Paste(id, self.opened));
+            #[cfg(not(windows))]
             self.send(Job::Restore(id));
         }
         if let Some((id, op)) = assistant {
             self.send(Job::Assistant(id, op));
         }
+        #[cfg(not(windows))]
         if let Some(id) = pin {
             self.send(Job::Pin(id));
         }
@@ -1848,7 +1917,11 @@ impl App {
             if !self.entries.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("← →  选择       ↵  复制")
+                        RichText::new(if cfg!(windows) {
+                            "← →  选择       ↵  复制       双击  粘贴"
+                        } else {
+                            "← →  选择       ↵  复制"
+                        })
                             .size(11.0)
                             .color(theme::muted()),
                     );
@@ -1860,6 +1933,8 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.panel.attach(_frame);
         self.process(ctx);
     }
 
@@ -1911,7 +1986,7 @@ impl eframe::App for App {
             }
         }
         if !self.settings_open && !self.ime_composing {
-            if ctx.input(|input| input.modifiers.command && input.key_pressed(Key::T))
+            if !cfg!(windows) && ctx.input(|input| input.modifiers.command && input.key_pressed(Key::T))
                 && let Some(entry) = self
                     .entries
                     .iter()
@@ -2125,6 +2200,7 @@ fn toggle(ui: &mut Ui, on: &mut bool, label: &str) {
 struct CardResponse {
     body: egui::Response,
     favorite: egui::Response,
+    #[cfg(not(windows))]
     pin: egui::Response,
     action: Option<AiAction>,
 }
@@ -2193,7 +2269,7 @@ fn card(
             source
         ));
     }
-    if entry.kind != Kind::Files {
+    if !cfg!(windows) && entry.kind != Kind::Files {
         let at = pos2(right - 74.0, rect.top() + 20.0);
         let r = Rect::from_center_size(at, vec2(26.0, 27.0));
         let click = ui.interact(r, ui.scope_id().with(("ai", entry.id)), Sense::click());
@@ -2283,11 +2359,12 @@ fn card(
         paint.text(
             pos2(rect.center().x, footer),
             Align2::CENTER_CENTER,
-            format!("⌘{}", index + 1),
+            if cfg!(windows) { format!("Ctrl+{}", index + 1) } else { format!("⌘{}", index + 1) },
             FontId::proportional(10.5),
             if selected { theme::accent() } else { theme::muted() },
         );
     }
+    #[cfg(not(windows))]
     let pin = {
         let at = pos2(right - 45.0, rect.top() + 20.0);
         let bounds = Rect::from_center_size(at, vec2(25.0, 27.0));
@@ -2313,6 +2390,7 @@ fn card(
         } else {
             "收藏"
         }),
+        #[cfg(not(windows))]
         pin,
         action,
     }

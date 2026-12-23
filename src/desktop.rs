@@ -1,9 +1,9 @@
 use std::sync::mpsc::Receiver;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use std::sync::{Arc, Mutex};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use global_hotkey::{GlobalHotKeyManager, hotkey::HotKey};
 
 use eframe::egui::{Context, Rect};
@@ -62,7 +62,11 @@ pub fn history_time(ms: i64) -> String {
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        crate::win::history_time(ms)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let minutes = ms.div_euclid(60_000).rem_euclid(1440);
         format!("{:02}:{:02} UTC", minutes / 60, minutes % 60)
@@ -135,15 +139,15 @@ pub struct Desktop {
     pub actions: Receiver<Action>,
     pub has_tray: bool,
     pub issues: Vec<String>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     _tray: Option<tray_icon::TrayIcon>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     hotkeys: Option<GlobalHotKeyManager>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     bindings: Arc<Mutex<[Option<HotKey>; 3]>>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 impl Desktop {
     pub fn new(ctx: &Context) -> Self {
         use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
@@ -157,33 +161,70 @@ impl Desktop {
         let tray = (|| -> anyhow::Result<_> {
             let menu = Menu::new();
             let open = MenuItem::new("剪贴板历史", true, None);
+            #[cfg(not(windows))]
             let capture = MenuItem::new("屏幕截图", true, None);
             let settings = MenuItem::new("偏好设置…", true, None);
             let separator = PredefinedMenuItem::separator();
             let quit = MenuItem::new("退出折页", true, None);
+            #[cfg(windows)]
+            menu.append_items(&[&open, &settings, &separator, &quit])?;
+            #[cfg(not(windows))]
             menu.append_items(&[&open, &capture, &settings, &separator, &quit])?;
             let bindings = [
                 (open.id().clone(), Action::Toggle),
+                #[cfg(not(windows))]
                 (capture.id().clone(), Action::Capture),
                 (settings.id().clone(), Action::Settings),
                 (quit.id().clone(), Action::Quit),
             ];
             let tx = tx.clone();
             let ctx = ctx.clone();
+            #[cfg(windows)]
+            let (sender, context) = (tx.clone(), ctx.clone());
             MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
                 if let Some((_, action)) = bindings.iter().find(|(id, _)| id == &event.id) {
                     let _ = tx.send(*action);
                     ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
                 }
             })));
+            #[cfg(windows)]
+            {
+                use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+                TrayIconEvent::set_event_handler(Some(move |event| {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                    ) {
+                        let _ = sender.send(Action::Toggle);
+                        context.request_repaint();
+                    }
+                }));
+            }
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
-                .with_icon_templated(Icon::from_rgba(tray_pixels(), 44, 44)?)
-                .with_tooltip("折页")
-                .build()?;
+                .with_tooltip("折页");
+            let icon = Icon::from_rgba(tray_pixels(), 44, 44)?;
+            #[cfg(windows)]
+            let tray = tray.with_icon(icon).with_menu_on_left_click(false);
+            #[cfg(not(windows))]
+            let tray = tray.with_icon_templated(icon);
+            let tray = tray.build()?;
             Ok(tray)
         })()
-        .map_err(|_| issues.push("菜单栏入口不可用".into()))
+        .map_err(|_| {
+            issues.push(
+                if cfg!(windows) {
+                    "系统托盘不可用"
+                } else {
+                    "菜单栏入口不可用"
+                }
+                .into(),
+            )
+        })
         .ok();
 
         let manager = GlobalHotKeyManager::new()
@@ -221,6 +262,10 @@ impl Desktop {
 
     pub fn shortcut(&self, index: usize, option: &str) -> anyhow::Result<()> {
         use anyhow::{Context as _, bail};
+        #[cfg(windows)]
+        if index != 0 {
+            return Ok(());
+        }
         let Some(manager) = &self.hotkeys else {
             bail!("无法注册系统快捷键")
         };
@@ -269,7 +314,7 @@ impl Desktop {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn tray_pixels() -> Vec<u8> {
     // 22 pt template. Four round viewfinder corners with a four-point glint.
     let mut pixels = vec![0; 44 * 44 * 4];
@@ -290,13 +335,15 @@ fn tray_pixels() -> Vec<u8> {
                     coverage += usize::from(corner <= 0.91 || sparkle);
                 }
             }
+            #[cfg(windows)]
+            pixels[(y * 44 + x) * 4..(y * 44 + x) * 4 + 3].copy_from_slice(&[58, 151, 240]);
             pixels[(y * 44 + x) * 4 + 3] = (coverage * 255 / 16) as u8;
         }
     }
     pixels
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl Desktop {
     pub fn shortcut(&self, _: usize, _: &str) -> anyhow::Result<()> {
         anyhow::bail!("此平台的系统快捷键适配尚未接入")

@@ -1,6 +1,6 @@
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 use crate::model::Snapshot;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 use anyhow::{Result, bail};
 
 #[cfg(target_os = "macos")]
@@ -279,10 +279,15 @@ mod native {
 #[cfg(target_os = "macos")]
 pub use native::Clipboard;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::Clipboard;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub struct Clipboard;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl Clipboard {
     pub fn new() -> Self {
         Self

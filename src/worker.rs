@@ -23,6 +23,8 @@ pub enum Job {
     },
     Record(Snapshot),
     Restore(i64),
+    #[cfg(windows)]
+    Paste(i64, Instant),
     Pin(i64),
     Assistant(i64, AiAction),
     RecordUsage(crate::usage::Usage),
@@ -49,6 +51,8 @@ pub enum Event {
     Configured(Config, u64),
     Changed,
     Restore(Snapshot),
+    #[cfg(windows)]
+    Paste(Snapshot, Instant),
     Pin(Snapshot),
     Assistant(Snapshot, AiAction),
     UsageChanged,
@@ -242,6 +246,17 @@ mod tests {
     }
 }
 
+fn restore(store: &mut Store, id: i64) -> Result<Snapshot> {
+    let snapshot = store.load(id)?;
+    for path in snapshot.paths() {
+        if !path.is_some_and(|path| path.is_file() || path.is_dir()) {
+            bail!("文件引用已失效，请重新复制原文件");
+        }
+    }
+    store.promote(id)?;
+    Ok(snapshot)
+}
+
 fn handle(store: &mut Store, job: Job) -> Result<Event> {
     Ok(match job {
         Job::Page {
@@ -258,16 +273,9 @@ fn handle(store: &mut Store, job: Job) -> Result<Event> {
             store.insert(&snapshot)?;
             Event::Changed
         }
-        Job::Restore(id) => {
-            let snapshot = store.load(id)?;
-            for path in snapshot.paths() {
-                if !path.is_some_and(|path| path.is_file() || path.is_dir()) {
-                    bail!("文件引用已失效，请重新复制原文件");
-                }
-            }
-            store.promote(id)?;
-            Event::Restore(snapshot)
-        }
+        #[cfg(windows)]
+        Job::Paste(id, opened) => Event::Paste(restore(store, id)?, opened),
+        Job::Restore(id) => Event::Restore(restore(store, id)?),
         Job::Pin(id) => {
             let snapshot = store.load(id)?;
             if snapshot.paths().any(|p| p.is_none_or(|p| !p.exists())) {

@@ -369,13 +369,22 @@ impl NativeUi {
     pub fn set_appearance(&self, _: Appearance) {}
     pub fn set_color_theme(&self, _: ColorTheme) {}
     pub fn system_is_dark(&self) -> bool {
+        #[cfg(windows)]
+        return crate::win::system_is_dark();
+        #[cfg(not(windows))]
         false
     }
     pub fn toggle_pins_visible(&self) {}
     pub fn launch_at_login_status(&self) -> u32 {
+        #[cfg(windows)]
+        return crate::win::login_status();
+        #[cfg(not(windows))]
         3
     }
-    pub fn set_launch_at_login(&self, _: bool) -> bool {
+    pub fn set_launch_at_login(&self, _enabled: bool) -> bool {
+        #[cfg(windows)]
+        return crate::win::set_login(_enabled);
+        #[cfg(not(windows))]
         false
     }
     pub fn set_dock_icon(&self, _: bool) {}
