@@ -79,6 +79,9 @@ typedef NS_ENUM(NSInteger, ZGesture) { Idle, WindowDrag, Crop, CropMove, Draw, T
     ZMark *_active, *_before;
     NSRect _initial;
     NSPoint _start, _fixed;
+    NSPoint _ocrDragStart, _ocrDragCurrent;
+    NSInteger _ocrDragMode;
+    NSInteger _ocrAnchorCaret;
     ZGesture _gesture;
     BOOL _changed;
 }
@@ -95,6 +98,7 @@ typedef NS_ENUM(NSInteger, ZGesture) { Idle, WindowDrag, Crop, CropMove, Draw, T
         _mosaicWidth = 24;
         _tile = 10;
         _fontSize = 20;
+        _ocrAnchorCaret = -1;
     }
     return self;
 }
@@ -226,10 +230,12 @@ typedef NS_ENUM(NSInteger, ZGesture) { Idle, WindowDrag, Crop, CropMove, Draw, T
 - (void)resetCursorRects {
     [super resetCursorRects];
     BOOL screen = self.panel.mode == ZScreen;
-    [self addCursorRect:self.visibleRect
-                 cursor:screen || _tool != ZMove
-                            ? (_tool == ZText ? NSCursor.IBeamCursor : NSCursor.crosshairCursor)
-                            : NSCursor.openHandCursor];
+    NSCursor *baseCursor = _ocrActive
+        ? NSCursor.IBeamCursor
+        : (screen || _tool != ZMove
+               ? (_tool == ZText ? NSCursor.IBeamCursor : NSCursor.crosshairCursor)
+               : NSCursor.openHandCursor);
+    [self addCursorRect:self.visibleRect cursor:baseCursor];
     if (!screen && self.panel.mode == ZImage) {
         for (int side = 0; side < 2; side++) {
             [self addCursorRect:NSMakeRect(side ? self.bounds.size.width - 6 : 0, 0, 6, self.bounds.size.height)
@@ -315,7 +321,216 @@ typedef NS_ENUM(NSInteger, ZGesture) { Idle, WindowDrag, Crop, CropMove, Draw, T
     self.needsDisplay = YES;
     [self.panel updateBar];
 }
+- (void)clearOCRSelection {
+    for (ZOCRBlock *b in _ocrBlocks)
+        b.selectedChars = [NSIndexSet indexSet];
+    self.needsDisplay = YES;
+}
+- (void)selectAllOCR {
+    for (ZOCRBlock *b in _ocrBlocks)
+        b.selectedChars = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, b.charRects.count)];
+    self.needsDisplay = YES;
+}
+- (NSUInteger)selectedOCRCharCount {
+    __block NSUInteger nonSpace = 0;
+    NSUInteger total = 0;
+    for (ZOCRBlock *b in _ocrBlocks) {
+        if (!b.selectedChars.count)
+            continue;
+        total += b.selectedChars.count;
+        [b.selectedChars enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+            (void)stop;
+            if (idx < b.charRanges.count) {
+                NSString *ch = [b.text substringWithRange:b.charRanges[idx].rangeValue];
+                if ([ch stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length)
+                    nonSpace++;
+            }
+        }];
+    }
+    return nonSpace > 0 ? nonSpace : total;
+}
+- (NSString *)selectedOCRText {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (ZOCRBlock *b in _ocrBlocks) {
+        if (!b.selectedChars.count)
+            continue;
+        NSMutableString *line = [NSMutableString string];
+        [b.selectedChars enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+            (void)stop;
+            if (idx < b.charRanges.count)
+                [line appendString:[b.text substringWithRange:b.charRanges[idx].rangeValue]];
+        }];
+        if (line.length)
+            [lines addObject:line];
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+- (NSPoint)ocrLocalPoint:(NSEvent *)event {
+    NSPoint raw = [self convertPoint:event.locationInWindow fromView:nil];
+    CGFloat sc = MAX(0.01, self.scale);
+    return NSMakePoint(raw.x / sc - _selection.origin.x, raw.y / sc - _selection.origin.y);
+}
+- (NSInteger)ocrBlockAtPoint:(NSPoint)pt pad:(CGFloat)pad {
+    for (NSInteger i = 0; i < (NSInteger)_ocrBlocks.count; i++) {
+        if (NSPointInRect(pt, NSInsetRect(_ocrBlocks[i].rect, -pad, -pad)))
+            return i;
+    }
+    return NSNotFound;
+}
+- (NSInteger)ocrCaretInBlock:(ZOCRBlock *)b atX:(CGFloat)x {
+    for (NSUInteger ci = 0; ci < b.charRects.count; ci++) {
+        if (x < NSMidX(b.charRects[ci].rectValue))
+            return (NSInteger)ci;
+    }
+    return (NSInteger)b.charRects.count;
+}
+- (NSInteger)ocrGlobalCaretAtPoint:(NSPoint)pt allowNearest:(BOOL)allowNearest pad:(CGFloat)pad {
+    if (!_ocrBlocks.count)
+        return NSNotFound;
+    NSInteger bi = [self ocrBlockAtPoint:pt pad:pad];
+    if (bi == NSNotFound) {
+        if (!allowNearest)
+            return NSNotFound;
+        CGFloat bestDist = CGFLOAT_MAX;
+        for (NSInteger i = 0; i < (NSInteger)_ocrBlocks.count; i++) {
+            NSRect r = _ocrBlocks[i].rect;
+            CGFloat dx = pt.x < NSMinX(r) ? (NSMinX(r) - pt.x) : (pt.x > NSMaxX(r) ? (pt.x - NSMaxX(r)) : 0);
+            CGFloat dy = pt.y < NSMinY(r) ? (NSMinY(r) - pt.y) : (pt.y > NSMaxY(r) ? (pt.y - NSMaxY(r)) : 0);
+            CGFloat d = dx * dx + (dy * 3.0) * (dy * 3.0);
+            if (d < bestDist) {
+                bestDist = d;
+                bi = i;
+            }
+        }
+    }
+    if (bi == NSNotFound)
+        return NSNotFound;
+    NSInteger prefix = 0;
+    for (NSInteger i = 0; i < bi; i++)
+        prefix += (NSInteger)_ocrBlocks[i].charRects.count;
+    ZOCRBlock *b = _ocrBlocks[bi];
+    if (allowNearest) {
+        if (pt.y < NSMinY(b.rect) - b.rect.size.height * 0.65)
+            return prefix;
+        if (pt.y > NSMaxY(b.rect) + b.rect.size.height * 0.65)
+            return prefix + (NSInteger)b.charRects.count;
+    }
+    return prefix + [self ocrCaretInBlock:b atX:pt.x];
+}
+- (void)selectOCRCaretFrom:(NSInteger)caretA to:(NSInteger)caretB {
+    NSInteger lo = MIN(caretA, caretB), hi = MAX(caretA, caretB);
+    NSInteger base = 0;
+    for (ZOCRBlock *b in _ocrBlocks) {
+        NSInteger n = (NSInteger)b.charRects.count;
+        NSInteger s = MAX(lo, base) - base;
+        NSInteger e = MIN(hi, base + n) - base;
+        if (e > s)
+            b.selectedChars = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange((NSUInteger)s, (NSUInteger)(e - s))];
+        else
+            b.selectedChars = [NSIndexSet indexSet];
+        base += n;
+    }
+    self.needsDisplay = YES;
+}
+static int ocrCharKind(NSString *ch) {
+    if (!ch.length)
+        return 0;
+    unichar u = [ch characterAtIndex:0];
+    if ([[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:u])
+        return 1;
+    if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') ||
+        u == '_' || u == '-' || u == '.')
+        return 2;
+    if (u >= 0x2E80 && ![[NSCharacterSet punctuationCharacterSet] characterIsMember:u] &&
+        u != 0x3001 && u != 0x3002 && u != 0xFF0C && u != 0xFF1A && u != 0xFF1B &&
+        u != 0xFF01 && u != 0xFF1F && u != 0xFF08 && u != 0xFF09 && u != 0x3010 && u != 0x3011)
+        return 3;
+    return 4;
+}
+- (NSRange)ocrWordRangeInBlock:(ZOCRBlock *)b atX:(CGFloat)x {
+    NSUInteger n = b.charRects.count;
+    if (!n)
+        return NSMakeRange(0, 0);
+    NSUInteger hit = n - 1;
+    CGFloat best = CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < n; i++) {
+        NSRect cr = b.charRects[i].rectValue;
+        if (x >= NSMinX(cr) && x <= NSMaxX(cr)) {
+            hit = i;
+            break;
+        }
+        CGFloat d = fabs(x - NSMidX(cr));
+        if (d < best) {
+            best = d;
+            hit = i;
+        }
+    }
+    int kind = ocrCharKind([b.text substringWithRange:b.charRanges[hit].rangeValue]);
+    if (kind == 4)
+        return NSMakeRange(hit, 1);
+    NSUInteger lo = hit, hi = hit;
+    while (lo > 0 && ocrCharKind([b.text substringWithRange:b.charRanges[lo - 1].rangeValue]) == kind)
+        lo--;
+    while (hi + 1 < n && ocrCharKind([b.text substringWithRange:b.charRanges[hi + 1].rangeValue]) == kind)
+        hi++;
+    return NSMakeRange(lo, hi - lo + 1);
+}
 - (void)mouseDown:(NSEvent *)event {
+    if (_ocrActive && _ocrBlocks.count) {
+        [self.window makeKeyAndOrderFront:nil];
+        [self.window makeFirstResponder:self];
+        CGFloat sc = MAX(0.01, self.scale);
+        CGFloat pad = 5.0 / sc;
+        NSPoint pt = [self ocrLocalPoint:event];
+        NSInteger hitBlock = [self ocrBlockAtPoint:pt pad:pad];
+        if (event.clickCount >= 3 && hitBlock != NSNotFound) {
+            [self clearOCRSelection];
+            ZOCRBlock *b = _ocrBlocks[hitBlock];
+            b.selectedChars = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, b.charRects.count)];
+            _ocrDragMode = 0;
+            self.needsDisplay = YES;
+            [self.panel updateBar];
+            return;
+        }
+        if (event.clickCount == 2 && hitBlock != NSNotFound) {
+            [self clearOCRSelection];
+            ZOCRBlock *b = _ocrBlocks[hitBlock];
+            NSRange wr = [self ocrWordRangeInBlock:b atX:pt.x];
+            b.selectedChars = [NSIndexSet indexSetWithIndexesInRange:wr];
+            NSInteger prefix = 0;
+            for (NSInteger i = 0; i < hitBlock; i++)
+                prefix += (NSInteger)_ocrBlocks[i].charRects.count;
+            _ocrAnchorCaret = prefix + (NSInteger)wr.location;
+            _ocrDragMode = 0;
+            self.needsDisplay = YES;
+            [self.panel updateBar];
+            return;
+        }
+        NSInteger caret = [self ocrGlobalCaretAtPoint:pt allowNearest:NO pad:pad];
+        if ((event.modifierFlags & NSEventModifierFlagShift) && _ocrAnchorCaret >= 0) {
+            NSInteger target = caret != NSNotFound ? caret : [self ocrGlobalCaretAtPoint:pt allowNearest:YES pad:pad];
+            if (target != NSNotFound) {
+                [self selectOCRCaretFrom:_ocrAnchorCaret to:target];
+                _ocrDragMode = 1;
+                [self.panel updateBar];
+                return;
+            }
+        }
+        if (caret != NSNotFound) {
+            [self clearOCRSelection];
+            _ocrAnchorCaret = caret;
+            _ocrDragStart = _ocrDragCurrent = pt;
+            _ocrDragMode = 1;
+            [self.panel updateBar];
+        } else {
+            [self clearOCRSelection];
+            _ocrAnchorCaret = -1;
+            _ocrDragStart = _ocrDragCurrent = pt;
+            _ocrDragMode = 2;
+            [self.panel updateBar];
+        }
+        return;
+    }
     [self.panel beginSelection];
     [self.window makeKeyAndOrderFront:nil];
     [self commitText];
@@ -400,6 +615,38 @@ typedef NS_ENUM(NSInteger, ZGesture) { Idle, WindowDrag, Crop, CropMove, Draw, T
     self.needsDisplay = YES;
 }
 - (void)mouseDragged:(NSEvent *)event {
+    if (_ocrActive && _ocrBlocks.count) {
+        CGFloat sc = MAX(0.01, self.scale);
+        NSPoint pt = [self ocrLocalPoint:event];
+        _ocrDragCurrent = pt;
+        if (_ocrDragMode == 1 && _ocrAnchorCaret >= 0) {
+            NSInteger focus = [self ocrGlobalCaretAtPoint:pt allowNearest:YES pad:5.0 / sc];
+            if (focus != NSNotFound) {
+                [self selectOCRCaretFrom:_ocrAnchorCaret to:focus];
+                [self.panel updateBar];
+            }
+        } else if (_ocrDragMode == 2) {
+            NSRect dragRect = NSMakeRect(MIN(_ocrDragStart.x, _ocrDragCurrent.x),
+                                         MIN(_ocrDragStart.y, _ocrDragCurrent.y),
+                                         fabs(_ocrDragCurrent.x - _ocrDragStart.x),
+                                         fabs(_ocrDragCurrent.y - _ocrDragStart.y));
+            if (dragRect.size.width > 2 / sc || dragRect.size.height > 2 / sc) {
+                for (ZOCRBlock *b in _ocrBlocks) {
+                    NSMutableIndexSet *picked = [NSMutableIndexSet indexSet];
+                    for (NSUInteger ci = 0; ci < b.charRects.count; ci++) {
+                        if (NSIntersectsRect(dragRect, b.charRects[ci].rectValue))
+                            [picked addIndex:ci];
+                    }
+                    b.selectedChars = picked;
+                }
+            } else {
+                [self clearOCRSelection];
+            }
+            self.needsDisplay = YES;
+            [self.panel updateBar];
+        }
+        return;
+    }
     if (_gesture == Crop || _gesture == CropMove)
         [self invalidateTranslation];
     if (_gesture == WindowDrag) {
@@ -451,6 +698,12 @@ typedef NS_ENUM(NSInteger, ZGesture) { Idle, WindowDrag, Crop, CropMove, Draw, T
     self.needsDisplay = YES;
 }
 - (void)mouseUp:(NSEvent *)event {
+    if (_ocrActive && _ocrBlocks.count) {
+        _ocrDragMode = 0;
+        self.needsDisplay = YES;
+        [self.panel updateBar];
+        return;
+    }
     if (_gesture == Crop && (_selection.size.width < 6 || _selection.size.height < 6))
         _selection = NSZeroRect;
     if (_gesture == Draw && (_tool == ZPen || _tool == ZMarker || _tool == ZMosaic))
@@ -461,6 +714,32 @@ typedef NS_ENUM(NSInteger, ZGesture) { Idle, WindowDrag, Crop, CropMove, Draw, T
     [self.panel updateBar];
 }
 - (void)rightMouseDown:(NSEvent *)event {
+    if (_ocrActive && _ocrBlocks.count) {
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"OCR"];
+        SEL copySel = NSSelectorFromString([self selectedOCRCharCount] ? @"ocrCopySelected:" : @"ocrCopyAll:");
+        NSString *copyTitle = [self selectedOCRCharCount] ? @"复制选中文字" : @"复制全部文字";
+        NSMenuItem *copyItem = [[NSMenuItem alloc] initWithTitle:copyTitle action:copySel keyEquivalent:@"c"];
+        copyItem.target = self.panel;
+        [menu addItem:copyItem];
+        NSMenuItem *allItem = [[NSMenuItem alloc] initWithTitle:@"全选文字"
+                                                         action:NSSelectorFromString(@"ocrSelectAll:")
+                                                  keyEquivalent:@"a"];
+        allItem.target = self.panel;
+        [menu addItem:allItem];
+        NSMenuItem *noteItem = [[NSMenuItem alloc] initWithTitle:@"打开为便签"
+                                                          action:NSSelectorFromString(@"ocrToNote:")
+                                                   keyEquivalent:@""];
+        noteItem.target = self.panel;
+        [menu addItem:noteItem];
+        [menu addItem:NSMenuItem.separatorItem];
+        NSMenuItem *exitItem = [[NSMenuItem alloc] initWithTitle:@"退出文字提取"
+                                                          action:NSSelectorFromString(@"ocrExit:")
+                                                   keyEquivalent:@""];
+        exitItem.target = self.panel;
+        [menu addItem:exitItem];
+        [NSMenu popUpContextMenu:menu withEvent:event forView:self];
+        return;
+    }
     [self selectTool:ZMove];
 }
 - (void)drawMark:(ZMark *)m {
@@ -554,6 +833,60 @@ typedef NS_ENUM(NSInteger, ZGesture) { Idle, WindowDrag, Crop, CropMove, Draw, T
             [self drawMark:m];
     if (_translated)
         [_translation drawAt:_selection.origin];
+    if (preview && _ocrActive && _ocrBlocks.count) {
+        CGFloat u = 1 / MAX(0.01, self.scale);
+        NSBezierPath *dim = [NSBezierPath bezierPathWithRect:_selection];
+        for (ZOCRBlock *b in _ocrBlocks) {
+            NSRect br = NSOffsetRect(b.rect, _selection.origin.x, _selection.origin.y);
+            br = NSInsetRect(br, -3 * u, -2 * u);
+            [dim appendBezierPath:[NSBezierPath bezierPathWithRoundedRect:br xRadius:4 * u yRadius:4 * u]];
+        }
+        dim.windingRule = NSWindingRuleEvenOdd;
+        [[NSColor colorWithWhite:0 alpha:0.36] setFill];
+        [dim fill];
+        for (ZOCRBlock *b in _ocrBlocks) {
+            NSRect br = NSOffsetRect(b.rect, _selection.origin.x, _selection.origin.y);
+            br = NSInsetRect(br, -3 * u, -2 * u);
+            NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:br xRadius:4 * u yRadius:4 * u];
+            [[NSColor colorWithWhite:1 alpha:0.55] setStroke];
+            bp.lineWidth = 0.85 * u;
+            [bp stroke];
+        }
+        // Translucent Live Text style sky-blue character highlight (underlying crisp glyphs stay 100% readable).
+        NSColor *selFill = [NSColor colorWithSRGBRed:0.06 green:0.48 blue:1.0 alpha:0.22];
+        [selFill setFill];
+        for (ZOCRBlock *b in _ocrBlocks) {
+            if (!b.selectedChars.count)
+                continue;
+            [b.selectedChars enumerateRangesUsingBlock:^(NSRange range, BOOL *stop) {
+                (void)stop;
+                NSRect merged = NSZeroRect;
+                for (NSUInteger ci = range.location; ci < NSMaxRange(range) && ci < b.charRects.count; ci++) {
+                    NSRect cr = b.charRects[ci].rectValue;
+                    merged = NSIsEmptyRect(merged) ? cr : NSUnionRect(merged, cr);
+                }
+                if (!NSIsEmptyRect(merged)) {
+                    NSRect hr = NSOffsetRect(merged, _selection.origin.x, _selection.origin.y);
+                    hr = NSInsetRect(hr, -0.5 * u, -1.0 * u);
+                    [[NSBezierPath bezierPathWithRoundedRect:hr xRadius:1.6 * u yRadius:1.6 * u] fill];
+                }
+            }];
+        }
+        if (_ocrDragMode == 2) {
+            CGFloat dw = fabs(_ocrDragCurrent.x - _ocrDragStart.x);
+            CGFloat dh = fabs(_ocrDragCurrent.y - _ocrDragStart.y);
+            if (dw > 2 * u || dh > 2 * u) {
+                NSRect dragRect = NSOffsetRect(
+                    NSMakeRect(MIN(_ocrDragStart.x, _ocrDragCurrent.x),
+                               MIN(_ocrDragStart.y, _ocrDragCurrent.y), dw, dh),
+                    _selection.origin.x, _selection.origin.y);
+                [[ZAccent() colorWithAlphaComponent:0.12] setFill];
+                NSRectFillUsingOperation(dragRect, NSCompositingOperationSourceOver);
+                [[ZAccent() colorWithAlphaComponent:0.65] setStroke];
+                NSFrameRectWithWidth(dragRect, 1.0 * u);
+            }
+        }
+    }
     [NSGraphicsContext restoreGraphicsState];
     if (!preview)
         return;
@@ -692,7 +1025,14 @@ typedef NS_ENUM(NSInteger, ZGesture) { Idle, WindowDrag, Crop, CropMove, Draw, T
     return CGImageRetain(rep.CGImage);
 }
 - (void)mouseMoved:(NSEvent *)event {
-    (void)event;
+    if (_ocrActive && _ocrBlocks.count) {
+        CGFloat sc = MAX(0.01, self.scale);
+        NSPoint pt = [self ocrLocalPoint:event];
+        if ([self ocrBlockAtPoint:pt pad:5.0 / sc] != NSNotFound)
+            [NSCursor.IBeamCursor set];
+        else
+            [NSCursor.crosshairCursor set];
+    }
     if (self.panel.mode == ZScreen && !NSIsEmptyRect(_selection))
         self.needsDisplay = YES;
 }

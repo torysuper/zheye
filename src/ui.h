@@ -14,6 +14,7 @@ typedef NS_ENUM(NSInteger, ZTool) {
     ZUndo,
     ZRedo,
     ZScroll,
+    ZOCR,
     ZAI,
     ZClose,
     ZPin,
@@ -85,6 +86,21 @@ void zheye_set_appearance(uint32_t mode);
 void zheye_set_color_theme(uint32_t scheme);
 bool zheye_system_is_dark(void);
 void zheye_toggle_pins_visible(void);
+@interface ZOCRBlock : NSObject
+@property NSRect rect; // Line rect in _selection pixel coordinates (top-left origin)
+@property NSString *text;
+@property NSArray<NSValue *> *charRects; // One NSRect per UTF-16 code unit / composed char range
+@property NSArray<NSValue *> *charRanges; // Corresponding NSRange in `text` for each entry in `charRects`
+@property NSIndexSet *selectedChars; // Selected indices into `charRects`
+@end
+
+NSArray<ZOCRBlock *> *ZRecognizeBlocks(CGImageRef image);
+void zheye_set_ocr_before_ai(bool enabled);
+void zheye_warmup_ocr(void);
+NSString *ZRecognizeText(CGImageRef image);
+void zheye_paste_to_previous(void);
+bool zheye_post_event_access(void);
+void zheye_request_post_event_access(void);
 uint32_t zheye_launch_at_login_status(void);
 bool zheye_set_launch_at_login(bool enabled);
 void zheye_set_dock_icon(bool show);
@@ -152,6 +168,9 @@ NSButton *ZButton(NSView *view, CGFloat x, NSString *symbol, NSString *tip, id t
 @property NSTextView *field;
 @property ZTranslation *translation;
 @property BOOL translated;
+@property NSArray<ZOCRBlock *> *ocrBlocks;
+@property BOOL ocrActive;
+@property BOOL ocrBusy;
 @property NSUInteger revision;
 - (CGFloat)scale;
 - (CGImageRef)renderSource CF_RETURNS_RETAINED;
@@ -161,6 +180,10 @@ NSButton *ZButton(NSView *view, CGFloat x, NSString *symbol, NSString *tip, id t
 - (void)commitText;
 - (void)undo:(BOOL)redo;
 - (void)removeSelected;
+- (NSString *)selectedOCRText;
+- (NSUInteger)selectedOCRCharCount;
+- (void)selectAllOCR;
+- (void)clearOCRSelection;
 - (void)copyMarksTo:(ZCanvas *)target;
 - (CGImageRef)render:(BOOL)withMarks CF_RETURNS_RETAINED;
 - (void)selectTool:(ZTool)tool;

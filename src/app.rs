@@ -2078,6 +2078,8 @@ impl App {
                         }
                         if response.body.double_clicked() {
                             copy = Some(entry.id);
+                            #[cfg(target_os = "macos")]
+                            self.native.paste_to_previous();
                         }
                         if response.body.drag_started() {
                             self.moving_entry = Some(entry.id);
@@ -3801,11 +3803,11 @@ impl App {
                 .size(12.5)
                 .color(theme::muted()),
         );
-        #[cfg(windows)]
         {
             ui.add_space(10.);
             ui.separator();
             let mut ocr_first = self.config.experimental_ocr_before_ai;
+            #[cfg(windows)]
             let engine_hint = if self.config.experimental_oneocr
                 && matches!(
                     crate::win::oneocr::status(),
@@ -3815,6 +3817,10 @@ impl App {
             } else {
                 "图片翻译、提取、总结时先用本机 OCR 取字再调用文本模型（建议在「截图」页开启 OneOCR，无文字时自动回退读图）。"
             };
+            #[cfg(target_os = "macos")]
+            let engine_hint = "图片提取、总结、识别时先用本机 Vision OCR 取字再调用文本模型（提速省 Token，无文字时自动回退读图）。";
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let engine_hint = "图片翻译、提取、总结时先用本机 OCR 取字再调用文本模型。";
             form_row(
                 ui,
                 "实验性 · 图片先本地 OCR 再调 AI",

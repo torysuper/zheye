@@ -60,7 +60,7 @@ static void toolbar(ZPanel *p) {
         assert(button.image);
         buttons++;
     }
-    assert(buttons == 16 && p.bar.isVisible);
+    assert(buttons == 17 && p.bar.isVisible);
 }
 static NSBitmapImageRep *fixture(int w, int h) {
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
@@ -230,8 +230,164 @@ static void tests(void) {
     drag(file.contentView, 14, 14, -28, 33);
     assert(file.frame.origin.x == x - 28);
     [file close];
+
+    // Live Text / Vision OCR character-level selection, translucent highlight & Cmd+C / Esc regression test.
+    int ow = 880, oh = 260;
+    NSBitmapImageRep *ocrRep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                                                                       pixelsWide:ow
+                                                                       pixelsHigh:oh
+                                                                    bitsPerSample:8
+                                                                  samplesPerPixel:4
+                                                                         hasAlpha:YES
+                                                                         isPlanar:NO
+                                                                   colorSpaceName:NSDeviceRGBColorSpace
+                                                                      bytesPerRow:0
+                                                                     bitsPerPixel:0];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext *ocrCtx = [NSGraphicsContext graphicsContextWithBitmapImageRep:ocrRep];
+    CGContextRef cg = ocrCtx.CGContext;
+    CGContextTranslateCTM(cg, 0, oh);
+    CGContextScaleCTM(cg, 1, -1);
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
+    [NSColor.whiteColor setFill];
+    NSRectFill(NSMakeRect(0, 0, ow, oh));
+    NSDictionary *l1Attr = @{
+        NSFontAttributeName : [NSFont systemFontOfSize:34 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName : [NSColor colorWithSRGBRed:0.08 green:0.08 blue:0.09 alpha:1.0]
+    };
+    NSDictionary *l2Attr = @{
+        NSFontAttributeName : [NSFont systemFontOfSize:28 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName : [NSColor colorWithSRGBRed:0.15 green:0.16 blue:0.18 alpha:1.0]
+    };
+    [@"因为目前在 macOS 上没法直接编译" drawAtPoint:NSMakePoint(48, 56) withAttributes:l1Attr];
+    [@"Windows 端的「移除 SaveNote 按钮」已完成" drawAtPoint:NSMakePoint(48, 132) withAttributes:l2Attr];
+    [NSGraphicsContext restoreGraphicsState];
+
+    ZPanel *ocrShot = openImage(ocrRep.CGImage, ZScreen, screen, NSZeroRect);
+    [ocrShot beginSelection];
+    ocrShot.canvas.selection = NSMakeRect(16, 24, ow - 32, oh - 48);
+    CGImageRef croppedOCR = [ocrShot.canvas renderSource];
+    NSArray<ZOCRBlock *> *ocrBlocks = ZRecognizeBlocks(croppedOCR);
+    CGImageRelease(croppedOCR);
+    assert(ocrBlocks.count >= 2);
+    ZOCRBlock *firstLine = ocrBlocks[0];
+    assert(firstLine.charRects.count == firstLine.charRanges.count && firstLine.charRects.count >= 14);
+    assert(firstLine.charRects[0].rectValue.origin.x < firstLine.charRects[1].rectValue.origin.x);
+    assert(firstLine.charRects[1].rectValue.origin.x < firstLine.charRects[2].rectValue.origin.x);
+    ocrShot.canvas.ocrBlocks = ocrBlocks;
+    ocrShot.canvas.ocrActive = YES;
+    [ocrShot updateBar];
+
+    // Drag across middle substring of Line 1: skip first char ('因') and last char ('译').
+    CGFloat sc = ocrShot.canvas.scale;
+    NSRect c1 = firstLine.charRects[1].rectValue;
+    NSRect cLast = firstLine.charRects[firstLine.charRects.count - 2].rectValue;
+    NSPoint pStart = NSMakePoint((ocrShot.canvas.selection.origin.x + NSMinX(c1) + 1.0) * sc,
+                                 (ocrShot.canvas.selection.origin.y + NSMidY(c1)) * sc);
+    NSPoint pEnd = NSMakePoint((ocrShot.canvas.selection.origin.x + NSMaxX(cLast) - 1.0) * sc,
+                               (ocrShot.canvas.selection.origin.y + NSMidY(cLast)) * sc);
+    drag(ocrShot.canvas, pStart.x, pStart.y, pEnd.x - pStart.x, pEnd.y - pStart.y);
+
+    NSString *pickedSub = [ocrShot.canvas selectedOCRText];
+    fprintf(stderr, "OCR partial selection: [%s]\n", pickedSub.UTF8String);
+    assert([ocrShot.canvas selectedOCRCharCount] >= 10);
+    assert(![pickedSub hasPrefix:@"因"] && ![pickedSub hasSuffix:@"译"]);
+    assert([pickedSub hasPrefix:@"为目前在"] && [pickedSub hasSuffix:@"直接编"]);
+    assert([pickedSub localizedCaseInsensitiveContainsString:@"macos"]);
+
+    // Render true composite (base bitmap + ZCanvas Live Text overlay) for visual verification.
+    NSBitmapImageRep *comp = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                                                                     pixelsWide:ow
+                                                                     pixelsHigh:oh
+                                                                  bitsPerSample:8
+                                                                samplesPerPixel:4
+                                                                       hasAlpha:YES
+                                                                       isPlanar:NO
+                                                                 colorSpaceName:NSDeviceRGBColorSpace
+                                                                    bytesPerRow:0
+                                                                   bitsPerPixel:0];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext *compG = [NSGraphicsContext graphicsContextWithBitmapImageRep:comp];
+    CGContextRef ccg = compG.CGContext;
+    CGContextTranslateCTM(ccg, 0, oh);
+    CGContextScaleCTM(ccg, 1, -1);
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ccg flipped:YES];
+    [ocrShot.canvas.picture drawInRect:NSMakeRect(0, 0, ow, oh)
+                              fromRect:NSZeroRect
+                             operation:NSCompositingOperationCopy
+                              fraction:1
+                        respectFlipped:YES
+                                 hints:nil];
+    [ocrShot.canvas drawPixels:YES];
+    [NSGraphicsContext restoreGraphicsState];
+    [[comp representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+        writeToFile:@"target/design-qa/interaction/ocr-selection.png"
+         atomically:YES];
+    recordView(ocrShot.bar.contentView, @"ocr-bar.png");
+
+    // Verify unselected char 0 ('因') background stays pure white, while selected char 1 ('为')
+    // background is light translucent blue (~RGB 200..245), keeping underlying glyphs crisp and dark.
+    NSRect unpickedBox = NSOffsetRect(firstLine.charRects[0].rectValue,
+                                      ocrShot.canvas.selection.origin.x,
+                                      ocrShot.canvas.selection.origin.y);
+    NSColor *whiteSample = [[comp colorAtX:(NSInteger)(NSMinX(unpickedBox) + 2) y:(NSInteger)(NSMinY(unpickedBox) + 1)]
+        colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    assert(whiteSample.redComponent > 0.94 && fabs(whiteSample.blueComponent - whiteSample.redComponent) < 0.03);
+    NSRect sampleBox = NSOffsetRect(c1, ocrShot.canvas.selection.origin.x, ocrShot.canvas.selection.origin.y);
+    NSColor *bgSample = [[comp colorAtX:(NSInteger)NSMidX(sampleBox) y:(NSInteger)(NSMinY(sampleBox) + 1)]
+        colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    assert(bgSample.blueComponent > bgSample.redComponent + 0.08 && bgSample.redComponent > 0.70);
+
+    // Press Cmd+C in OCR mode: MUST copy selected text (ZCopyNote), MUST NOT close capture or copy image!
+    lastMessage = 0;
+    noteValue = nil;
+    NSEvent *cmdC = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                     location:NSZeroPoint
+                                modifierFlags:NSEventModifierFlagCommand
+                                    timestamp:0
+                                 windowNumber:ocrShot.windowNumber
+                                      context:nil
+                                   characters:@"c"
+                  charactersIgnoringModifiers:@"c"
+                                    isARepeat:NO
+                                      keyCode:8];
+    assert([ocrShot performKeyEquivalent:cmdC]);
+    assert(ocrShot.isVisible && ocrShot.canvas.ocrActive);
+    assert(lastMessage == ZCopyNote && [noteValue isEqualToString:pickedSub]);
+
+    // Press Cmd+A then Cmd+C: selects all recognized lines and copies full text without closing.
+    NSEvent *cmdA = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                     location:NSZeroPoint
+                                modifierFlags:NSEventModifierFlagCommand
+                                    timestamp:0
+                                 windowNumber:ocrShot.windowNumber
+                                      context:nil
+                                   characters:@"a"
+                  charactersIgnoringModifiers:@"a"
+                                    isARepeat:NO
+                                      keyCode:0];
+    assert([ocrShot performKeyEquivalent:cmdA]);
+    assert([ocrShot performKeyEquivalent:cmdC]);
+    assert(ocrShot.isVisible && [noteValue containsString:@"因为"] && [noteValue containsString:@"Windows"]);
+
+    // First Esc exits OCR mode without closing screenshot; second Esc closes screenshot.
+    NSEvent *esc = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                    location:NSZeroPoint
+                               modifierFlags:0
+                                   timestamp:0
+                                windowNumber:ocrShot.windowNumber
+                                     context:nil
+                                  characters:@"\x1b"
+                 charactersIgnoringModifiers:@"\x1b"
+                                   isARepeat:NO
+                                     keyCode:53];
+    [ocrShot sendEvent:esc];
+    assert(!ocrShot.canvas.ocrActive && ocrShot.isVisible);
+    [ocrShot sendEvent:esc];
+    assert(!ocrShot.isVisible);
+
     puts("Passed: front window, hover, overlap, clipping, click, crop, drag, same toolbar, direct pin geometry, box/line edits, undo/redo, Chinese text, "
-         "marker, mosaic, pixel export, placement, resize, note isolation and file pin.");
+         "marker, mosaic, pixel export, placement, resize, note isolation, file pin, and Live Text OCR selection + Cmd+C.");
 }
 static ZPanel *waitForNote(NSString *expected, ZPanel *capture) {
     NSDate *start = [NSDate date];

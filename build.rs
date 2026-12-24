@@ -22,6 +22,7 @@ fn main() {
             "AppKit",
             "Carbon",
             "CoreGraphics",
+            "CoreText",
             "CoreMedia",
             "CoreVideo",
             "ImageIO",
@@ -30,6 +31,7 @@ fn main() {
             "UniformTypeIdentifiers",
             "Security",
             "ServiceManagement",
+            "Vision",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

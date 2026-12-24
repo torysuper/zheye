@@ -1860,9 +1860,9 @@ impl Workspace {
                         if *ai_menu_open {
                             260.0
                         } else if *generated {
-                            176.0
-                        } else {
                             144.0
+                        } else {
+                            112.0
                         },
                         if *ai_menu_open { 90.0 } else { 44.0 },
                     ),
@@ -2830,9 +2830,6 @@ fn show_note_toolbar(
                     if icons::button(ui, "pen", tip, editing).clicked() {
                         cmd = Some(ToolbarCmd::ToggleNoteEdit);
                     }
-                }
-                if icons::button(ui, "clock", "存入剪贴板历史  Ctrl+S", false).clicked() {
-                    cmd = Some(ToolbarCmd::SaveNote);
                 }
                 if icons::button(ui, "copy", "复制  Ctrl+C", true).clicked() {
                     cmd = Some(ToolbarCmd::Copy);

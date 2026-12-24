@@ -1,11 +1,13 @@
 #import "ui.h"
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <Vision/Vision.h>
 
 typedef struct {
     uint32_t id;
@@ -63,6 +65,165 @@ void zheye_filename_parts(int64_t seconds, char *output, size_t count) {
     if (!localtime_r(&value, &date))
         return;
     strftime(output, count, "%Y-%m-%d-%H-%M-%S", &date);
+}
+
+@implementation ZOCRBlock
+@end
+
+bool zheye_post_event_access(void) {
+    return CGPreflightPostEventAccess();
+}
+
+void zheye_request_post_event_access(void) {
+    CGRequestPostEventAccess();
+}
+
+void zheye_paste_to_previous(void) {
+    static BOOL prompted = NO;
+    if (!CGPreflightPostEventAccess()) {
+        if (!prompted) {
+            prompted = YES;
+            CGRequestPostEventAccess();
+        }
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+                       CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+                       CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, true); // V
+                       CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, false);
+                       if (down && up) {
+                           CGEventSetFlags(down, kCGEventFlagMaskCommand);
+                           CGEventSetFlags(up, kCGEventFlagMaskCommand);
+                           CGEventPost(kCGHIDEventTap, down);
+                           CGEventPost(kCGHIDEventTap, up);
+                       }
+                       if (down) CFRelease(down);
+                       if (up) CFRelease(up);
+                       if (src) CFRelease(src);
+                   });
+}
+
+void zheye_warmup_ocr(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                CGContextRef ctx = CGBitmapContextCreate(NULL, 64, 64, 8, 256, cs,
+                                                         (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+                CGColorSpaceRelease(cs);
+                if (!ctx) return;
+                CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
+                CGContextFillRect(ctx, CGRectMake(0, 0, 64, 64));
+                CGImageRef img = CGBitmapContextCreateImage(ctx);
+                CGContextRelease(ctx);
+                if (!img) return;
+                (void)ZRecognizeText(img);
+                CGImageRelease(img);
+            }
+        });
+    });
+}
+
+NSArray<ZOCRBlock *> *ZRecognizeBlocks(CGImageRef image) {
+    if (!image)
+        return @[];
+    double w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+    if (w < 1 || h < 1)
+        return @[];
+    VNRecognizeTextRequest *req = [VNRecognizeTextRequest new];
+    req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    req.recognitionLanguages = @[ @"zh-Hans", @"en-US" ];
+    req.usesLanguageCorrection = YES;
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    NSError *error = nil;
+    if (![handler performRequests:@[ req ] error:&error] || !req.results.count)
+        return @[];
+    NSMutableArray<ZOCRBlock *> *rawBlocks = [NSMutableArray array];
+    for (VNRecognizedTextObservation *obs in req.results) {
+        VNRecognizedText *top = [obs topCandidates:1].firstObject;
+        NSString *str = top.string;
+        if (!str.length)
+            continue;
+        CGRect nb = obs.boundingBox; // Normalized, bottom-left origin
+        CGFloat lx = nb.origin.x * w;
+        CGFloat ly = (1.0 - nb.origin.y - nb.size.height) * h;
+        CGFloat lw = nb.size.width * w;
+        CGFloat lh = nb.size.height * h;
+        NSRect lineRect = NSMakeRect(lx, ly, lw, lh);
+
+        // Extract composed character sequences and compute exact monotonic per-character boxes across
+        // Vision's lineRect using CoreText (CTLineGetOffsetForStringIndex), avoiding Vision's post-language-
+        // correction range shift on mixed CJK + Latin lines.
+        NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
+        [str enumerateSubstringsInRange:NSMakeRange(0, str.length)
+                                options:NSStringEnumerationByComposedCharacterSequences
+                             usingBlock:^(NSString *sub, NSRange subRange, NSRange enclosing, BOOL *stop) {
+                                 (void)sub;
+                                 (void)enclosing;
+                                 (void)stop;
+                                 [ranges addObject:[NSValue valueWithRange:subRange]];
+                             }];
+        NSUInteger count = ranges.count;
+        NSMutableArray<NSValue *> *cRects = [NSMutableArray arrayWithCapacity:count];
+        static NSDictionary *ctAttrs = nil;
+        static dispatch_once_t ctOnce;
+        dispatch_once(&ctOnce, ^{
+            ctAttrs = @{NSFontAttributeName : [NSFont systemFontOfSize:24 weight:NSFontWeightRegular]};
+        });
+        NSAttributedString *attrStr = [[NSAttributedString alloc] initWithString:str attributes:ctAttrs];
+        CTLineRef ctLine = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
+        double typoTotal = ctLine ? CTLineGetTypographicBounds(ctLine, NULL, NULL, NULL) : 0;
+        for (NSUInteger i = 0; i < count; i++) {
+            NSRange rg = ranges[i].rangeValue;
+            CGFloat cx, cw;
+            if (ctLine && typoTotal > 0.5) {
+                CGFloat o0 = CTLineGetOffsetForStringIndex(ctLine, rg.location, NULL);
+                CGFloat o1 = CTLineGetOffsetForStringIndex(ctLine, NSMaxRange(rg), NULL);
+                double f0 = MAX(0.0, MIN(1.0, o0 / typoTotal));
+                double f1 = MAX(f0, MIN(1.0, o1 / typoTotal));
+                cx = lx + lw * f0;
+                cw = MAX(1.0, lw * (f1 - f0));
+            } else {
+                cx = lx + lw * ((double)i / MAX((NSUInteger)1, count));
+                cw = MAX(1.0, lw / MAX((NSUInteger)1, count));
+            }
+            [cRects addObject:[NSValue valueWithRect:NSMakeRect(cx, ly, cw, lh)]];
+        }
+        if (ctLine)
+            CFRelease(ctLine);
+
+        ZOCRBlock *block = [ZOCRBlock new];
+        block.rect = lineRect;
+        block.text = str;
+        block.charRanges = ranges;
+        block.charRects = cRects;
+        block.selectedChars = [NSIndexSet indexSet];
+        [rawBlocks addObject:block];
+    }
+    // Sort blocks in natural reading order: top-to-bottom, then left-to-right on same line baseline.
+    [rawBlocks sortUsingComparator:^NSComparisonResult(ZOCRBlock *a, ZOCRBlock *b) {
+        CGFloat ay = NSMidY(a.rect), by = NSMidY(b.rect);
+        CGFloat avgH = (a.rect.size.height + b.rect.size.height) * 0.5;
+        if (fabs(ay - by) < avgH * 0.45) {
+            if (a.rect.origin.x < b.rect.origin.x) return NSOrderedAscending;
+            if (a.rect.origin.x > b.rect.origin.x) return NSOrderedDescending;
+            return NSOrderedSame;
+        }
+        return ay < by ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    return rawBlocks;
+}
+
+NSString *ZRecognizeText(CGImageRef image) {
+    NSArray<ZOCRBlock *> *blocks = ZRecognizeBlocks(image);
+    if (!blocks.count)
+        return nil;
+    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithCapacity:blocks.count];
+    for (ZOCRBlock *b in blocks)
+        [lines addObject:b.text];
+    return [lines componentsJoinedByString:@"\n"];
 }
 
 bool zheye_resolve_file_url(const char *input, char *output, size_t capacity) {

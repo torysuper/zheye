@@ -6,6 +6,8 @@
 static NSString *endpoint, *model, *visionModel, *apiKey;
 static NSArray<NSString *> *prompts;
 static bool useMessages;
+static bool ocrBeforeAI;
+void zheye_set_ocr_before_ai(bool enabled) { ocrBeforeAI = enabled; }
 static NSDictionary *parameters[2];
 static NSTimeInterval timeouts[2];
 static ZUsageCallback usageCallback;
@@ -480,6 +482,21 @@ static NSDictionary *imagePart(CGImageRef source, BOOL messages) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             if (direct) {
+                if (ocrBeforeAI && op != ZVisionTranslate && model.length) {
+                    NSString *recognized = self.cancelled ? nil : ZRecognizeText(image);
+                    if (recognized.length) {
+                        CGImageRelease(image);
+                        self.modelID = model;
+                        self.options = parameters[0];
+                        self.timeout = timeouts[0];
+                        if (op == ZVisionOCR) {
+                            [self deliver:recognized];
+                            return;
+                        }
+                        [self sendContent:recognized];
+                        return;
+                    }
+                }
                 NSDictionary *part = self.cancelled ? nil : imagePart(image, self.messages);
                 CGImageRelease(image);
                 if (!part) {

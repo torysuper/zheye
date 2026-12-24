@@ -218,7 +218,11 @@ static const NSUInteger borderless = NSWindowStyleMaskBorderless | NSWindowStyle
     return NO;
 }
 @end
-@interface ZBarButton : NSButton
+@interface ZBarButton : NSButton {
+    NSTrackingArea *_track;
+    CGColorRef _savedBg;
+    BOOL _hovering;
+}
 @end
 @implementation ZBarButton
 - (BOOL)acceptsFirstMouse:(NSEvent *)e {
@@ -226,6 +230,65 @@ static const NSUInteger borderless = NSWindowStyleMaskBorderless | NSWindowStyle
 }
 - (void)resetCursorRects {
     [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_track)
+        [self removeTrackingArea:_track];
+    _track = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                          options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways |
+                                                  NSTrackingInVisibleRect
+                                            owner:self
+                                         userInfo:nil];
+    [self addTrackingArea:_track];
+}
+- (void)animateScale:(CGFloat)to duration:(CFTimeInterval)dur {
+    if (!self.layer)
+        return;
+    CGRect b = self.layer.bounds;
+    if (CGRectIsEmpty(b))
+        return;
+    self.layer.anchorPoint = CGPointMake(0.5, 0.5);
+    self.layer.position = CGPointMake(NSMidX(self.frame), NSMidY(self.frame));
+    CABasicAnimation *anim = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    anim.toValue = @(to);
+    anim.duration = dur;
+    anim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    anim.removedOnCompletion = NO;
+    anim.fillMode = kCAFillModeForwards;
+    [self.layer addAnimation:anim forKey:@"hover-scale"];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    (void)event;
+    if (!self.isEnabled)
+        return;
+    _hovering = YES;
+    _savedBg = self.layer.backgroundColor ? CGColorRetain(self.layer.backgroundColor) : NULL;
+    if (!_savedBg || CGColorGetAlpha(_savedBg) < 0.05) {
+        self.layer.backgroundColor = [NSColor colorWithWhite:0.5 alpha:0.13].CGColor;
+    }
+    [self animateScale:1.07 duration:0.12];
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    _hovering = NO;
+    if (_savedBg) {
+        self.layer.backgroundColor = _savedBg;
+        CGColorRelease(_savedBg);
+        _savedBg = NULL;
+    } else {
+        self.layer.backgroundColor = nil;
+    }
+    [self animateScale:1.0 duration:0.12];
+}
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    self.alphaValue = highlighted ? 0.68 : 1.0;
+    [self animateScale:highlighted ? 0.93 : (_hovering ? 1.07 : 1.0) duration:0.08];
+}
+- (void)dealloc {
+    if (_savedBg)
+        CGColorRelease(_savedBg);
 }
 @end
 
@@ -654,10 +717,143 @@ static void pulse(ZPanel *p) {
     [self updateBar];
     ZActions(self, _note.string, NULL, op);
 }
+- (NSString *)allOCRText {
+    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithCapacity:_canvas.ocrBlocks.count];
+    for (ZOCRBlock *b in _canvas.ocrBlocks)
+        if (b.text.length)
+            [lines addObject:b.text];
+    return [lines componentsJoinedByString:@"\n"];
+}
+- (void)copyOCRString:(NSString *)text button:(id)sender restoreTitle:(NSString *)restore highlight:(BOOL)keepHighlight {
+    if (!text.length)
+        return;
+    if (!getenv("ZHEYE_TEST_NO_PASTEBOARD")) {
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        [pb setString:text forType:NSPasteboardTypeString];
+    }
+    ZSend(ZCopyNote, 0, [text dataUsingEncoding:NSUTF8StringEncoding]);
+    if ([sender isKindOfClass:NSButton.class]) {
+        NSButton *btn = (NSButton *)sender;
+        btn.title = @"✓ 已复制";
+        btn.contentTintColor = ZAccent();
+        btn.layer.backgroundColor = ZSelected().CGColor;
+        btn.layer.borderColor = ZAccent().CGColor;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           btn.title = restore;
+                           btn.contentTintColor = keepHighlight ? ZAccent() : ZInk();
+                           btn.layer.backgroundColor = keepHighlight ? ZSelected().CGColor : NSColor.clearColor.CGColor;
+                           btn.layer.borderColor = keepHighlight ? [ZAccent() colorWithAlphaComponent:0.55].CGColor : ZBorder().CGColor;
+                       });
+    }
+    if (!getenv("ZHEYE_TEST_NO_PASTEBOARD")) {
+        NSUInteger count = 0;
+        for (NSUInteger i = 0; i < text.length; i++) {
+            unichar u = [text characterAtIndex:i];
+            if (![[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:u])
+                count++;
+        }
+        NSPanel *toast = ZPlate(NSMakeSize(188, 34));
+        toast.level = self.level + 2;
+        NSString *msg = [NSString stringWithFormat:@"✓ 已复制文字（%lu 字）", (unsigned long)MAX((NSUInteger)1, count)];
+        NSTextField *label = [NSTextField labelWithString:msg];
+        label.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+        label.textColor = ZInk();
+        label.alignment = NSTextAlignmentCenter;
+        label.frame = NSMakeRect(8, 8, 172, 18);
+        [toast.contentView addSubview:label];
+        NSRect work = (self.screen ?: NSScreen.mainScreen).visibleFrame;
+        [toast setFrameOrigin:NSMakePoint(NSMidX(work) - 94, NSMaxY(work) - 62)];
+        [toast orderFrontRegardless];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           [toast close];
+                       });
+    }
+}
+- (void)ocrCopySelected:(id)sender {
+    NSString *text = [_canvas selectedOCRText];
+    if (!text.length)
+        text = [self allOCRText];
+    [self copyOCRString:text button:sender restoreTitle:@"复制选中" highlight:YES];
+}
+- (void)ocrCopyAll:(id)sender {
+    [self copyOCRString:[self allOCRText] button:sender restoreTitle:@"复制全部" highlight:NO];
+}
+- (void)ocrSelectAll:(id)sender {
+    (void)sender;
+    [_canvas selectAllOCR];
+    [self updateBar];
+}
+- (void)ocrToNote:(id)sender {
+    (void)sender;
+    NSString *text = [_canvas selectedOCRCharCount] ? [_canvas selectedOCRText] : [self allOCRText];
+    if (text.length) {
+        ZPanel *owner = _mode == ZScreen ? self : nil;
+        _canvas.ocrActive = NO;
+        _canvas.ocrBlocks = nil;
+        [_canvas.window invalidateCursorRectsForView:_canvas];
+        _canvas.needsDisplay = YES;
+        [self updateBar];
+        ZOpenNote(text, owner);
+    }
+}
+- (void)ocrExit:(id)sender {
+    (void)sender;
+    _canvas.ocrActive = NO;
+    _canvas.ocrBusy = NO;
+    _canvas.ocrBlocks = nil;
+    [_canvas.window invalidateCursorRectsForView:_canvas];
+    _canvas.needsDisplay = YES;
+    [self updateBar];
+}
+- (void)runLocalOCR {
+    if (_mode == ZNote || _mode == ZFile || NSIsEmptyRect(_canvas.selection))
+        return;
+    if (_canvas.ocrActive) {
+        [self ocrExit:nil];
+        return;
+    }
+    _aiMenuOpen = NO;
+    CGImageRef img = [_canvas renderSource];
+    if (!img)
+        return;
+    _canvas.ocrBusy = YES;
+    _canvas.ocrActive = YES;
+    _canvas.ocrBlocks = nil;
+    [_canvas.window invalidateCursorRectsForView:_canvas];
+    [self updateBar];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<ZOCRBlock *> *blocks = ZRecognizeBlocks(img);
+        CGImageRelease(img);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.isVisible)
+                return;
+            self.canvas.ocrBusy = NO;
+            if (blocks.count) {
+                self.canvas.ocrBlocks = blocks;
+                self.canvas.ocrActive = YES;
+                [self.canvas.window invalidateCursorRectsForView:self.canvas];
+                self.canvas.needsDisplay = YES;
+                [self updateBar];
+            } else {
+                self.canvas.ocrActive = NO;
+                [self.canvas.window invalidateCursorRectsForView:self.canvas];
+                [self updateBar];
+                ZFail(@"未在选区中识别到文字");
+            }
+        });
+    });
+}
 - (void)updateBar {
     if (_mode == ZFile)
         return;
-    NSInteger layout = _canvas.tool + 1 + (_canvas.translation ? (_canvas.translated ? 20 : 40) : 0) + (_aiMenuOpen ? 100 : 0);
+    NSUInteger selChars = (_canvas.ocrActive && !_canvas.ocrBusy) ? [_canvas selectedOCRCharCount] : 0;
+    NSInteger ocrState = _canvas.ocrActive
+        ? (_canvas.ocrBusy ? 1000 : (2000 + (NSInteger)_canvas.ocrBlocks.count * 10000 + (NSInteger)MIN(selChars, (NSUInteger)9999)))
+        : 0;
+    NSInteger layout = _canvas.tool + 1 + (_canvas.translation ? (_canvas.translated ? 20 : 40) : 0) + (_aiMenuOpen ? 100 : 0) + ocrState;
     if (_bar && _mode != ZNote && _bar.contentView.identifier.integerValue == layout) {
         for (NSView *v in _bar.contentView.subviews) {
             if (![v isKindOfClass:NSButton.class])
@@ -679,23 +875,24 @@ static void pulse(ZPanel *p) {
     }
     BOOL note = _mode == ZNote;
     BOOL showAI = _aiMenuOpen;
-    BOOL options = showAI || (!note && _canvas.tool != ZMove);
-    NSArray *items = note ? @[ @(ZAI), @(ZSaveNote), @(ZCopy), @(ZClose) ] : @[
+    BOOL showOCR = !note && _canvas.ocrActive;
+    BOOL options = showAI || showOCR || (!note && _canvas.tool != ZMove);
+    NSArray *items = note ? @[ @(ZAI), @(ZCopy), @(ZClose) ] : @[
         @(ZMove), @(ZBox), @(ZArrow), @(ZLine), @(ZPen), @(ZMarker), @(ZMosaic), @(ZText), @(-1), @(ZUndo),
-        @(ZRedo), @(-1), @(ZScroll), @(ZAI), @(ZClose), @(ZPin), @(ZSave), @(ZCopy)
+        @(ZRedo), @(-1), @(ZScroll), @(ZOCR), @(ZAI), @(ZClose), @(ZPin), @(ZSave), @(ZCopy)
     ];
     NSArray *symbols = @[
         @"arrow.up.and.down.and.arrow.left.and.right", @"rectangle", @"arrow.up.right", @"line.diagonal",
         @"pencil", @"highlighter", @"square.grid.3x3.fill", @"textformat", @"arrow.uturn.backward",
-        @"arrow.uturn.forward", @"arrow.up.and.down.square", @"sparkles", @"xmark", @"pin",
+        @"arrow.uturn.forward", @"arrow.up.and.down.square", @"text.viewfinder", @"sparkles", @"xmark", @"pin",
         @"arrow.down.to.line", @"doc.on.doc", @"clock"
     ];
     NSArray *tips = @[
         @"移动或调整选区  V", @"矩形  R", @"箭头  A", @"直线  L", @"画笔  P", @"记号笔  H", @"涂抹马赛克  M",
-        @"文字  T", @"撤销  ⌘Z", @"重做  ⇧⌘Z", @"滚动截图  G", @"AI 读图、翻译、提取、总结", @"关闭  Esc",
+        @"文字  T", @"撤销  ⌘Z", @"重做  ⇧⌘Z", @"滚动截图  G", @"本机离线文字提取  O", @"AI 读图、翻译、提取、总结", @"关闭  Esc",
         @"钉到桌面  ⌘T", @"另存为  ⌘S", @"复制  ⌘C", @"存入剪贴板历史  ⌘S"
     ];
-    CGFloat barWidth = note ? (showAI ? 248 : 140) : (_canvas.translation ? 670 : 542);
+    CGFloat barWidth = note ? (showAI ? 264 : 112) : (_canvas.translation ? 702 : 574);
     _bar = ZPlate(NSMakeSize(barWidth, options ? 80 : 42));
     _bar.level = self.level;
     NSView *v = _bar.contentView;
@@ -736,6 +933,8 @@ static void pulse(ZPanel *p) {
             tip = @"隐藏工具条  Tab";
             symbol = @"pin.fill";
         }
+        if (showOCR && i == ZCopy)
+            tip = @"复制截图图片";
         NSButton *button = ZButton(v, x, symbol, tip, self, @selector(button:));
         button.tag = i;
         if (i == ZScroll)
@@ -744,14 +943,62 @@ static void pulse(ZPanel *p) {
             button.enabled = _canvas.canUndo;
         if (i == ZRedo)
             button.enabled = _canvas.canRedo;
-        if ((!note && !_aiMenuOpen && i == _canvas.tool) || (_aiMenuOpen && i == ZAI) || i == ZCopy ||
-            (_mode == ZImage && i == ZPin)) {
+        if ((!note && !_aiMenuOpen && !showOCR && i == _canvas.tool) || (_aiMenuOpen && i == ZAI) ||
+            (showOCR && i == ZOCR) || (!showOCR && i == ZCopy) || (_mode == ZImage && i == ZPin)) {
             button.layer.backgroundColor = selected().CGColor;
             button.contentTintColor = ZAccent();
         }
         x += 32;
     }
-    if (showAI) {
+    if (showOCR) {
+        NSBox *sep = [NSBox new];
+        sep.boxType = NSBoxSeparator;
+        sep.frame = NSMakeRect(10, 37, NSWidth(v.bounds) - 20, 1);
+        [v addSubview:sep];
+        NSString *statusText = _canvas.ocrBusy
+            ? @"Vision OCR · 正在识别文字…"
+            : selChars
+                ? [NSString stringWithFormat:@"已选 %lu 字 · 按 ⌘C 复制", (unsigned long)selChars]
+                : [NSString stringWithFormat:@"Vision OCR · 已识别 %lu 处 · 划选或框选文字",
+                                             (unsigned long)_canvas.ocrBlocks.count];
+        NSTextField *info = [NSTextField labelWithString:statusText];
+        info.font = [NSFont systemFontOfSize:12.5];
+        info.textColor = [ZInk() colorWithAlphaComponent:0.75];
+        info.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSMutableArray<NSArray *> *btns = [NSMutableArray array];
+        if (selChars)
+            [btns addObject:@[ @"复制选中", NSStringFromSelector(@selector(ocrCopySelected:)), @(72), @(78), @YES, @"复制选中的文字  ⌘C" ]];
+        [btns addObjectsFromArray:@[
+            @[ @"复制全部", NSStringFromSelector(@selector(ocrCopyAll:)), @(68), @(77), @NO, @"复制识别到的全部文字" ],
+            @[ @"转便签", NSStringFromSelector(@selector(ocrToNote:)), @(58), @(79), @NO, @"将选中或全部文字打开为便签" ],
+            @[ @"退出", NSStringFromSelector(@selector(ocrExit:)), @(48), @(80), @NO, @"退出文字提取  Esc" ],
+        ]];
+        CGFloat rightX = NSWidth(v.bounds) - 10;
+        for (NSArray *spec in btns.reverseObjectEnumerator) {
+            CGFloat bw = [spec[2] doubleValue];
+            BOOL hi = [spec[4] boolValue];
+            rightX -= bw;
+            NSButton *b = [[ZBarButton alloc] initWithFrame:NSMakeRect(rightX, 6, bw, 25)];
+            b.title = spec[0];
+            b.tag = [spec[3] integerValue];
+            b.toolTip = spec[5];
+            b.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+            b.bordered = NO;
+            b.wantsLayer = YES;
+            b.layer.cornerRadius = 6;
+            b.layer.borderWidth = 0.85;
+            b.layer.borderColor = hi ? [ZAccent() colorWithAlphaComponent:0.55].CGColor : ZBorder().CGColor;
+            b.layer.backgroundColor = hi ? ZSelected().CGColor : NSColor.clearColor.CGColor;
+            b.contentTintColor = hi ? ZAccent() : ZInk();
+            b.target = self;
+            b.action = NSSelectorFromString(spec[1]);
+            b.enabled = !_canvas.ocrBusy;
+            [v addSubview:b];
+            rightX -= 6;
+        }
+        info.frame = NSMakeRect(14, 9, MAX(80, rightX - 18), 18);
+        [v addSubview:info];
+    } else if (showAI) {
         NSBox *sep = [NSBox new];
         sep.boxType = NSBoxSeparator;
         sep.frame = NSMakeRect(10, 37, NSWidth(v.bounds) - 20, 1);
@@ -853,7 +1100,12 @@ static void pulse(ZPanel *p) {
         [self close];
         return;
     }
+    if (tool == ZOCR) {
+        [self runLocalOCR];
+        return;
+    }
     if (tool == ZAI) {
+        _canvas.ocrActive = NO;
         _aiMenuOpen = !_aiMenuOpen;
         [self updateBar];
         return;
@@ -875,6 +1127,10 @@ static void pulse(ZPanel *p) {
         return;
     }
     if (tool <= ZText) {
+        if (_canvas.ocrActive) {
+            _canvas.ocrActive = NO;
+            _canvas.ocrBlocks = nil;
+        }
         [_canvas selectTool:tool];
         return;
     }
@@ -969,6 +1225,19 @@ static void pulse(ZPanel *p) {
                 return YES;
             }
         }
+        if (_canvas.ocrActive) {
+            if ([key isEqual:@"a"]) {
+                [self ocrSelectAll:nil];
+                return YES;
+            }
+            if ([key isEqual:@"c"]) {
+                if ([_canvas selectedOCRCharCount])
+                    [self ocrCopySelected:[_bar.contentView viewWithTag:78]];
+                else
+                    [self ocrCopyAll:[_bar.contentView viewWithTag:77]];
+                return YES;
+            }
+        }
         if ([key isEqual:@"c"]) {
             [self performTool:ZCopy];
             return YES;
@@ -1003,7 +1272,10 @@ static void pulse(ZPanel *p) {
         return;
     if (e.type == NSEventTypeKeyDown && !_canvas.field && !(_note && _note.hasMarkedText)) {
         if (e.keyCode == 53) {
-            [self close];
+            if (_canvas.ocrActive)
+                [self ocrExit:nil];
+            else
+                [self close];
             return;
         }
         if (e.keyCode == 48) {
@@ -1020,7 +1292,14 @@ static void pulse(ZPanel *p) {
         return;
     }
     if (e.keyCode == 36) {
-        [self performTool:ZCopy];
+        if (_canvas.ocrActive) {
+            if ([_canvas selectedOCRCharCount])
+                [self ocrCopySelected:[_bar.contentView viewWithTag:78]];
+            else
+                [self ocrCopyAll:[_bar.contentView viewWithTag:77]];
+        } else {
+            [self performTool:ZCopy];
+        }
         return;
     }
     if (e.keyCode == 51 || e.keyCode == 117) {
@@ -1052,7 +1331,7 @@ static void pulse(ZPanel *p) {
         [_canvas setNeedsDisplay:YES];
         return;
     }
-    if ([key isEqual:@"c"] && _mode == ZScreen && _canvas.picture) {
+    if ([key isEqual:@"c"] && _mode == ZScreen && _canvas.picture && !_canvas.ocrActive) {
         NSPoint loc = [_canvas convertPoint:[self mouseLocationOutsideOfEventStream] fromView:nil];
         CGImageRef img = [_canvas.picture CGImageForProposedRect:NULL context:nil hints:nil];
         if (img) {
@@ -1104,6 +1383,10 @@ static void pulse(ZPanel *p) {
                 CGImageRelease(dot);
             }
         }
+        return;
+    }
+    if ([key isEqual:@"o"] && _mode != ZNote && _mode != ZFile && !NSIsEmptyRect(_canvas.selection)) {
+        [self runLocalOCR];
         return;
     }
     if ([key isEqual:@"g"]) {

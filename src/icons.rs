@@ -10,18 +10,30 @@ pub fn button(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response 
     response.widget_info(|| {
         eframe::egui::WidgetInfo::labeled(eframe::egui::Role::Button, ui.is_enabled(), label)
     });
-    if response.hovered() || selected {
-        ui.painter()
-            .rect_filled(rect, 7.0, if selected { p.selected } else { p.hover });
+    let hovered = response.hovered() && ui.is_enabled();
+    let down = response.is_pointer_button_down_on() && ui.is_enabled();
+    let hover_t = ui.ctx().animate_bool_responsive(response.id.with("hover"), hovered);
+    let press_t = ui.ctx().animate_bool_responsive(response.id.with("press"), down);
+    if hovered || selected || hover_t > 0.01 {
+        let base_bg = if selected { p.selected } else { p.hover };
+        let alpha = if selected {
+            base_bg.a()
+        } else {
+            (base_bg.a() as f32 * hover_t.clamp(0.0, 1.0)).round() as u8
+        };
+        let bg = Color32::from_rgba_unmultiplied(base_bg.r(), base_bg.g(), base_bg.b(), alpha);
+        let expand = hover_t * 0.8 - press_t * 1.4;
+        ui.painter().rect_filled(rect.expand(expand), 7.0, bg);
     }
     let color = if !ui.is_enabled() {
         p.disabled
-    } else if selected {
+    } else if selected || hovered {
         p.accent
     } else {
         p.ink
     };
-    draw(ui.painter(), icon, rect.center(), color);
+    let scale = 1.0 + 0.08 * hover_t - 0.14 * press_t;
+    draw_scaled(ui.painter(), icon, rect.center(), color, scale);
     response.on_hover_text(label)
 }
 

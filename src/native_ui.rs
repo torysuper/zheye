@@ -127,6 +127,9 @@ mod mac {
         fn zheye_set_dock_icon(show: bool);
         fn zheye_activate_app();
         fn zheye_install_app_menu();
+        fn zheye_set_ocr_before_ai(enabled: bool);
+        fn zheye_warmup_ocr();
+        fn zheye_paste_to_previous();
         fn zheye_ai_config(config: *const NativeAiConfig, key: *const c_char);
         fn zheye_models(ticket: u64, endpoint: *const c_char, key: *const c_char, messages: bool);
         fn zheye_import_legacy_key(account: *const c_char, buffer: *mut u8, capacity: usize)
@@ -194,10 +197,12 @@ mod mac {
             unsafe {
                 zheye_set_ui_callback(callback);
                 zheye_set_usage_callback(usage_callback);
+                zheye_warmup_ocr();
             }
             Self { events }
         }
         pub fn render(&self, _: &Context) {}
+        #[allow(dead_code)]
         pub fn has_overlays(&self) -> bool {
             false
         }
@@ -212,7 +217,12 @@ mod mac {
             unsafe { zheye_capture_history(record) }
         }
         pub fn set_experimental_oneocr(&self, _: bool) {}
-        pub fn set_experimental_ocr_before_ai(&self, _: bool) {}
+        pub fn set_experimental_ocr_before_ai(&self, enabled: bool) {
+            unsafe { zheye_set_ocr_before_ai(enabled) }
+        }
+        pub fn paste_to_previous(&self) {
+            unsafe { zheye_paste_to_previous() }
+        }
         pub fn set_appearance(&self, appearance: Appearance) {
             unsafe { zheye_set_appearance(appearance.code()) }
         }
