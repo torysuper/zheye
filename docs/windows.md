@@ -26,7 +26,7 @@
 
 ## 开发与验证
 
-在 Windows x64 上安装 mise，从仓库根目录运行以下 PowerShell 命令。Windows 配置固定 Rust 1.97.1 GNU 和 WinLibs GCC 16.2.0，使用 Cargo.lock 构建。默认的 mise.toml 保留给原项目。
+在 Windows x64 上安装 mise 和 Visual Studio 2022 生成工具。选择「使用 C++ 的桌面开发」，保留 MSVC v143 x64/x86 生成工具和 Windows 11 SDK。安装目录可以自定义。Windows 配置通过 mise 固定 Rust 1.97.1 MSVC，使用 Cargo.lock 构建，保留原有的 mise.toml。请从仓库根目录运行以下 PowerShell 命令。
 
 ~~~powershell
 mise.exe trust mise.windows.toml
