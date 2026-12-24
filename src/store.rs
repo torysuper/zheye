@@ -136,6 +136,14 @@ impl Store {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE extra_preferences ADD COLUMN experimental_oneocr INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE extra_preferences ADD COLUMN experimental_ocr_before_ai INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE token_usage ADD COLUMN duration_ms INTEGER",
             [],
         );
@@ -170,10 +178,17 @@ impl Store {
             )
             .map(|s| crate::model::Appearance::from_sql(&s))
             .unwrap_or_default();
-        let (color_theme, filename_template, toggle_pins_shortcut, show_dock_icon) = self
+        let (
+            color_theme,
+            filename_template,
+            toggle_pins_shortcut,
+            show_dock_icon,
+            experimental_oneocr,
+            experimental_ocr_before_ai,
+        ) = self
             .conn
             .query_row(
-                "SELECT color_theme,filename_template,toggle_pins_shortcut,show_dock_icon FROM extra_preferences WHERE singleton=1",
+                "SELECT color_theme,filename_template,toggle_pins_shortcut,show_dock_icon,experimental_oneocr,experimental_ocr_before_ai FROM extra_preferences WHERE singleton=1",
                 [],
                 |row| {
                     Ok((
@@ -181,6 +196,8 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, bool>(3)?,
+                        row.get::<_, bool>(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 },
             )
@@ -189,6 +206,8 @@ impl Store {
                     crate::model::ColorTheme::Graphite,
                     crate::model::DEFAULT_FILENAME_TEMPLATE.into(),
                     String::new(),
+                    false,
+                    false,
                     false,
                 )
             });
@@ -221,6 +240,8 @@ impl Store {
                     color_theme,
                     filename_template,
                     show_dock_icon,
+                    experimental_oneocr,
+                    experimental_ocr_before_ai,
                     capture_history: row.get(0)?,
                     max_entries: row.get(1)?,
                     retention_days: row.get(2)?,
@@ -256,12 +277,14 @@ impl Store {
             params![config.appearance.sql()],
         )?;
         transaction.execute(
-            "UPDATE extra_preferences SET color_theme=?1,filename_template=?2,toggle_pins_shortcut=?3,show_dock_icon=?4 WHERE singleton=1",
+            "UPDATE extra_preferences SET color_theme=?1,filename_template=?2,toggle_pins_shortcut=?3,show_dock_icon=?4,experimental_oneocr=?5,experimental_ocr_before_ai=?6 WHERE singleton=1",
             params![
                 config.color_theme.sql(),
                 config.filename_template,
                 config.shortcuts[2],
                 config.show_dock_icon,
+                config.experimental_oneocr,
+                config.experimental_ocr_before_ai,
             ],
         )?;
         transaction.execute(

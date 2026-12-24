@@ -156,6 +156,109 @@ pub fn draw_scaled(paint: &Painter, icon: &str, center: Pos2, color: Color32, sc
             line(&[(-5.5, 5.5), (5.5, -5.5), (-0.5, -5.5)]);
             line(&[(5.5, -5.5), (5.5, 0.5)]);
         }
+        "line" => {
+            line(&[(-5.5, 5.5), (5.5, -5.5)]);
+        }
+        "text" => {
+            line(&[(-5.5, -5.5), (5.5, -5.5)]);
+            line(&[(0.0, -5.5), (0.0, 6.0)]);
+            line(&[(-2.2, 6.0), (2.2, 6.0)]);
+        }
+        "scroll" => {
+            paint.rect_stroke(
+                Rect::from_center_size(center, vec2(12.0, 14.0) * scale),
+                2.0 * scale,
+                stroke,
+                StrokeKind::Inside,
+            );
+            line(&[(-2.5, -2.5), (0.0, -4.8), (2.5, -2.5)]);
+            line(&[(0.0, -4.5), (0.0, 4.5)]);
+            line(&[(-2.5, 2.5), (0.0, 4.8), (2.5, 2.5)]);
+        }
+        "clock" => {
+            paint.circle_stroke(center, 6.2 * scale, stroke);
+            line(&[(0.0, -3.5), (0.0, 0.2), (2.8, 1.8)]);
+        }
+        "pause" => {
+            line(&[(-2.8, -5.0), (-2.8, 5.0)]);
+            line(&[(2.8, -5.0), (2.8, 5.0)]);
+        }
+        "play" => {
+            let pts = vec![point(-3.5, -5.2), point(5.2, 0.0), point(-3.5, 5.2)];
+            paint.add(Shape::convex_polygon(pts, color, stroke));
+        }
+        "compare" => {
+            paint.rect_stroke(
+                Rect::from_center_size(center, vec2(14.0, 10.5) * scale),
+                1.8 * scale,
+                stroke,
+                StrokeKind::Inside,
+            );
+            line(&[(0.0, -5.2), (0.0, 5.2)]);
+        }
+        "note" => {
+            paint.rect_stroke(
+                Rect::from_center_size(center, vec2(12.0, 13.5) * scale),
+                1.8 * scale,
+                stroke,
+                StrokeKind::Inside,
+            );
+            line(&[(-3.2, -2.5), (3.2, -2.5)]);
+            line(&[(-3.2, 0.5), (3.2, 0.5)]);
+            line(&[(-3.2, 3.5), (1.2, 3.5)]);
+        }
+        "ocr" => {
+            for (x, y) in [(-6.0, -6.0), (6.0, -6.0), (6.0, 6.0), (-6.0, 6.0)] {
+                line(&[(x, y * 0.45), (x, y), (x * 0.45, y)]);
+            }
+            line(&[(-3.0, -2.0), (3.0, -2.0)]);
+            line(&[(-3.0, 0.5), (3.0, 0.5)]);
+            line(&[(-3.0, 3.0), (1.0, 3.0)]);
+        }
+        "translate" => {
+            paint.rect_stroke(
+                Rect::from_center_size(point(0.0, -0.8), vec2(13.5, 10.5) * scale),
+                2.2 * scale,
+                stroke,
+                StrokeKind::Inside,
+            );
+            line(&[(-3.5, -2.5), (3.5, -2.5)]);
+            line(&[(0.0, -4.0), (0.0, 2.0)]);
+            line(&[(-2.5, 1.8), (2.5, -1.8)]);
+        }
+        "extract" => {
+            paint.rect_stroke(
+                Rect::from_center_size(center, vec2(14.0, 11.5) * scale),
+                1.8 * scale,
+                stroke,
+                StrokeKind::Inside,
+            );
+            for y in [-2.6, 0.0, 2.6] {
+                paint.circle_filled(point(-3.8, y), 0.9 * scale, color);
+                line(&[(-1.2, y), (4.2, y)]);
+            }
+        }
+        "summarize" => {
+            line(&[(-5.5, -3.8), (5.5, -3.8)]);
+            line(&[(-5.5, -0.6), (5.5, -0.6)]);
+            line(&[(-5.5, 2.6), (2.0, 2.6)]);
+        }
+        "pin-filled" => {
+            let pts = vec![
+                point(-4.5, -7.0),
+                point(4.5, -7.0),
+                point(2.8, -5.0),
+                point(2.8, -1.3),
+                point(5.5, 1.6),
+                point(5.5, 3.0),
+                point(-5.5, 3.0),
+                point(-5.5, 1.6),
+                point(-2.8, -1.3),
+                point(-2.8, -5.0),
+            ];
+            paint.add(Shape::convex_polygon(pts, color, stroke));
+            line(&[(0.0, 3.0), (0.0, 7.5)]);
+        }
         "pen" => {
             line(&[
                 (-6.0, 6.0),

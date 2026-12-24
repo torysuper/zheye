@@ -23,6 +23,12 @@ pub enum Event {
 
 pub struct NativeUi {
     pub events: Receiver<Event>,
+    #[cfg(windows)]
+    tx: mpsc::Sender<Event>,
+    #[cfg(windows)]
+    ctx: Context,
+    #[cfg(windows)]
+    workspace: std::cell::RefCell<crate::win::workspace::Workspace>,
 }
 
 #[cfg(target_os = "macos")]
@@ -191,6 +197,10 @@ mod mac {
             }
             Self { events }
         }
+        pub fn render(&self, _: &Context) {}
+        pub fn has_overlays(&self) -> bool {
+            false
+        }
         pub fn capture(&self, id: u32) -> bool {
             if !unsafe { zheye_request_capture_access() } {
                 return false;
@@ -201,6 +211,8 @@ mod mac {
         pub fn set_history(&self, record: bool) {
             unsafe { zheye_capture_history(record) }
         }
+        pub fn set_experimental_oneocr(&self, _: bool) {}
+        pub fn set_experimental_ocr_before_ai(&self, _: bool) {}
         pub fn set_appearance(&self, appearance: Appearance) {
             unsafe { zheye_set_appearance(appearance.code()) }
         }
@@ -349,42 +361,195 @@ mod mac {
         }
     }
 }
+
+#[cfg(windows)]
+mod win_ui {
+    use super::*;
+    use eframe::egui::ViewportId;
+
+    pub fn source_icon(name: &str) -> Option<ColorImage> {
+        crate::win::source_icon(name)
+    }
+
+    impl NativeUi {
+        pub fn new(ctx: &Context) -> Self {
+            let (tx, events) = mpsc::channel();
+            let workspace = crate::win::workspace::Workspace::new(ctx.clone(), tx.clone());
+            Self {
+                events,
+                tx,
+                ctx: ctx.clone(),
+                workspace: std::cell::RefCell::new(workspace),
+            }
+        }
+        pub fn render(&self, ctx: &Context) {
+            self.workspace.borrow_mut().render(ctx);
+        }
+        pub fn has_overlays(&self) -> bool {
+            self.workspace.borrow().has_overlays()
+        }
+        pub fn capture(&self, id: u32) -> bool {
+            self.workspace.borrow_mut().start_capture(id)
+        }
+        pub fn set_history(&self, record: bool) {
+            self.workspace.borrow_mut().set_history(record);
+        }
+        pub fn set_experimental_oneocr(&self, enabled: bool) {
+            self.workspace
+                .borrow_mut()
+                .set_experimental_oneocr(enabled);
+        }
+        pub fn set_experimental_ocr_before_ai(&self, enabled: bool) {
+            self.workspace
+                .borrow_mut()
+                .set_experimental_ocr_before_ai(enabled);
+        }
+        pub fn set_appearance(&self, _: Appearance) {}
+        pub fn set_color_theme(&self, _: ColorTheme) {}
+        pub fn system_is_dark(&self) -> bool {
+            crate::win::system_is_dark()
+        }
+        pub fn toggle_pins_visible(&self) {
+            self.workspace.borrow_mut().toggle_pins_visible();
+        }
+        pub fn launch_at_login_status(&self) -> u32 {
+            crate::win::login_status()
+        }
+        pub fn set_launch_at_login(&self, enabled: bool) -> bool {
+            crate::win::set_login(enabled)
+        }
+        pub fn set_dock_icon(&self, _: bool) {}
+        pub fn activate_app(&self) {}
+        pub fn install_app_menu(&self) {}
+        pub fn choose_config_path(&self, save: bool) {
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let path = if save {
+                    crate::win::choose_save_file(
+                        None,
+                        Some("折页配置.json"),
+                        &[("JSON 配置文件 (*.json)", "*.json"), ("所有文件 (*.*)", "*.*")],
+                        "json",
+                    )
+                } else {
+                    crate::win::choose_open_file(
+                        None,
+                        &[("JSON 配置文件 (*.json)", "*.json"), ("所有文件 (*.*)", "*.*")],
+                    )
+                };
+                let _ = tx.send(if save {
+                    Event::ConfigExport(path)
+                } else {
+                    Event::ConfigImport(path)
+                });
+                ctx.request_repaint_of(ViewportId::ROOT);
+            });
+        }
+        pub fn choose_path(
+            &self,
+            directory: Option<&Path>,
+            format: Option<ExportFormat>,
+            filename: Option<&str>,
+        ) {
+            let dir = directory.map(Path::to_path_buf);
+            let name = filename.map(str::to_owned);
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let ev = match format {
+                    None => Event::Directory(crate::win::choose_folder(dir.as_deref())),
+                    Some(fmt) => {
+                        let (filters, ext) = match fmt {
+                            ExportFormat::Png => (
+                                [("PNG 图片 (*.png)", "*.png"), ("所有文件 (*.*)", "*.*")],
+                                "png",
+                            ),
+                            ExportFormat::Jpeg => (
+                                [("JPEG 图片 (*.jpg;*.jpeg)", "*.jpg;*.jpeg"), ("所有文件 (*.*)", "*.*")],
+                                "jpg",
+                            ),
+                        };
+                        let default_name = name
+                            .as_deref()
+                            .unwrap_or(if fmt == ExportFormat::Jpeg {
+                                "折页截图.jpg"
+                            } else {
+                                "折页截图.png"
+                            });
+                        Event::Save(crate::win::choose_save_file(
+                            dir.as_deref(),
+                            Some(default_name),
+                            &filters,
+                            ext,
+                        ))
+                    }
+                };
+                let _ = tx.send(ev);
+                ctx.request_repaint_of(ViewportId::ROOT);
+            });
+        }
+        pub fn pin(&self, snapshot: &Snapshot) -> Option<u64> {
+            self.workspace.borrow_mut().pin_snapshot(snapshot)
+        }
+        pub fn assistant(&self, snapshot: &Snapshot, action: AiAction) {
+            self.workspace
+                .borrow_mut()
+                .assistant_from_clipboard(snapshot, action);
+        }
+        pub fn list_models(&self, ticket: u64, endpoint: &str, key: &str, messages: bool) -> bool {
+            self.workspace
+                .borrow()
+                .list_models(ticket, endpoint, key, messages)
+        }
+        pub fn import_legacy_key(
+            &self,
+            _: &str,
+        ) -> Result<zeroize::Zeroizing<String>, &'static str> {
+            Err("仅 macOS 旧版支持导入")
+        }
+        pub fn ai_config(&self, config: &AiConfig, key: &str) -> bool {
+            self.workspace.borrow_mut().set_ai_config(config, key);
+            true
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub use mac::source_icon;
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub use win_ui::source_icon;
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn source_icon(_: &str) -> Option<ColorImage> {
     None
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 impl NativeUi {
     pub fn new(_: &Context) -> Self {
         Self {
             events: mpsc::channel().1,
         }
     }
+    pub fn render(&self, _: &Context) {}
+    pub fn has_overlays(&self) -> bool {
+        false
+    }
     pub fn capture(&self, _: u32) -> bool {
         false
     }
     pub fn set_history(&self, _: bool) {}
+    pub fn set_experimental_oneocr(&self, _: bool) {}
+    pub fn set_experimental_ocr_before_ai(&self, _: bool) {}
     pub fn set_appearance(&self, _: Appearance) {}
     pub fn set_color_theme(&self, _: ColorTheme) {}
     pub fn system_is_dark(&self) -> bool {
-        #[cfg(windows)]
-        return crate::win::system_is_dark();
-        #[cfg(not(windows))]
         false
     }
     pub fn toggle_pins_visible(&self) {}
     pub fn launch_at_login_status(&self) -> u32 {
-        #[cfg(windows)]
-        return crate::win::login_status();
-        #[cfg(not(windows))]
         3
     }
-    pub fn set_launch_at_login(&self, _enabled: bool) -> bool {
-        #[cfg(windows)]
-        return crate::win::set_login(_enabled);
-        #[cfg(not(windows))]
+    pub fn set_launch_at_login(&self, _: bool) -> bool {
         false
     }
     pub fn set_dock_icon(&self, _: bool) {}

@@ -42,6 +42,10 @@ struct TabPress {
 pub struct App {
     #[cfg(windows)]
     panel: crate::win::Panel,
+    #[cfg(windows)]
+    root_waking_for_overlay: bool,
+    #[cfg(windows)]
+    child_viewport_alive: bool,
     clipboard: Clipboard,
     desktop: Desktop,
     worker: Worker,
@@ -83,12 +87,17 @@ pub struct App {
     usage_filter: crate::usage::Filter,
     usage_query: Option<crate::usage::Filter>,
     usage_page: Option<crate::usage::Page>,
+    usage_error: Option<String>,
     prompt_action: AiAction,
     api_key: String,
     credentials: crate::credentials::Credentials,
     stored_key: bool,
     ai_status: String,
     clipboard_notice: Option<String>,
+    #[cfg(windows)]
+    oneocr_notice: Option<(bool, String)>,
+    #[cfg(windows)]
+    oneocr_copy_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     adding: Option<String>,
     edit_tab: Option<String>,
     press: Option<TabPress>,
@@ -117,6 +126,10 @@ impl App {
         Ok(Self {
             #[cfg(windows)]
             panel: crate::win::Panel::default(),
+            #[cfg(windows)]
+            root_waking_for_overlay: false,
+            #[cfg(windows)]
+            child_viewport_alive: false,
             clipboard: Clipboard::new(),
             desktop,
             worker,
@@ -158,12 +171,17 @@ impl App {
             usage_filter: Default::default(),
             usage_query: None,
             usage_page: None,
+            usage_error: None,
             prompt_action: AiAction::VisionOcr,
             api_key: String::new(),
             credentials,
             stored_key: false,
             ai_status: String::new(),
             clipboard_notice: None,
+            #[cfg(windows)]
+            oneocr_notice: None,
+            #[cfg(windows)]
+            oneocr_copy_rx: None,
             adding: None,
             edit_tab: None,
             press: None,
@@ -238,7 +256,10 @@ impl App {
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(visible));
         if visible {
             #[cfg(windows)]
-            self.panel.show(self.settings_open);
+            {
+                self.root_waking_for_overlay = false;
+                self.panel.show(self.settings_open);
+            }
             self.opened = Instant::now();
             if !self.panel_pinned && self.search.is_empty() {
                 self.selection = self.entries.first().map(|entry| entry.id);
@@ -287,9 +308,12 @@ impl App {
             return;
         };
         if !self.native.capture(screen.id) {
-            self.notice =
+            self.notice = if cfg!(windows) {
+                "无法捕获当前显示器画面，请重试。".into()
+            } else {
                 "请在 macOS「隐私与安全性 → 屏幕与系统音频录制」允许折页截图，然后重新启动。"
-                    .into();
+                    .into()
+            };
             self.visibility(ctx, true);
             return;
         }
@@ -573,6 +597,10 @@ impl App {
                         }
                     }
                     self.native.set_history(config.screenshot_history);
+                    self.native
+                        .set_experimental_oneocr(config.experimental_oneocr);
+                    self.native
+                        .set_experimental_ocr_before_ai(config.experimental_ocr_before_ai);
                     self.config = config;
                     self.categories = categories;
                     self.data_ready = true;
@@ -582,6 +610,11 @@ impl App {
                     self.native.set_appearance(config.appearance);
                     self.native.set_color_theme(config.color_theme);
                     self.native.set_dock_icon(config.show_dock_icon || self.settings_open);
+                    self.native.set_history(config.screenshot_history);
+                    self.native
+                        .set_experimental_oneocr(config.experimental_oneocr);
+                    self.native
+                        .set_experimental_ocr_before_ai(config.experimental_ocr_before_ai);
                     self.config = config;
                     self.refresh(false);
                 }
@@ -637,10 +670,33 @@ impl App {
                 }
                 Event::Pin(snapshot) => self.open_pin(snapshot),
                 Event::Assistant(snapshot, op) => self.native.assistant(&snapshot, op),
-                Event::UsageChanged => self.usage_query = None,
+                Event::UsageChanged => {
+                    self.usage_query = None;
+                    self.usage_error = None;
+                    if self.settings_open {
+                        let prefs_id =
+                            ViewportId::from_hash_of(("preferences", self.settings_epoch));
+                        ctx.request_repaint_of(prefs_id);
+                    }
+                    ctx.request_repaint();
+                }
                 Event::Usage(page) => {
+                    self.usage_error = None;
                     if self.usage_query == Some(page.filter) {
                         self.usage_page = Some(page);
+                    }
+                    if self.settings_open {
+                        let prefs_id =
+                            ViewportId::from_hash_of(("preferences", self.settings_epoch));
+                        ctx.request_repaint_of(prefs_id);
+                    }
+                }
+                Event::UsageError(error) => {
+                    self.usage_error = Some(error);
+                    if self.settings_open {
+                        let prefs_id =
+                            ViewportId::from_hash_of(("preferences", self.settings_epoch));
+                        ctx.request_repaint_of(prefs_id);
                     }
                 }
                 Event::Source(source, image) => {
@@ -720,6 +776,54 @@ impl App {
         if ctx.input(|input| input.viewport().close_requested()) && self.desktop.has_tray {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.visibility(ctx, false);
+        }
+        #[cfg(windows)]
+        {
+            if let Some(rx) = &self.oneocr_copy_rx
+                && let Ok(res) = rx.try_recv()
+            {
+                self.oneocr_copy_rx = None;
+                match res {
+                    Ok(dir) => {
+                        self.oneocr_notice = Some((
+                            true,
+                            format!("已从本机 Win11 截图工具提取引擎到 {}，OneOCR 已开启。", dir.display()),
+                        ));
+                        if !self.config.experimental_oneocr {
+                            self.configure(Config {
+                                experimental_oneocr: true,
+                                ..self.config.clone()
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.oneocr_notice = Some((false, err));
+                    }
+                }
+                if self.settings_open {
+                    let prefs_id = ViewportId::from_hash_of(("preferences", self.settings_epoch));
+                    ctx.request_repaint_of(prefs_id);
+                }
+            }
+            let has_overlays = self.native.has_overlays();
+            if !has_overlays {
+                self.child_viewport_alive = false;
+            } else if !self.visible
+                && !self.root_waking_for_overlay
+                && !self.child_viewport_alive
+            {
+                self.root_waking_for_overlay = true;
+                ctx.send_viewport_cmd_to(
+                    ViewportId::ROOT,
+                    ViewportCommand::OuterPosition(pos2(-32000.0, -32000.0)),
+                );
+                ctx.send_viewport_cmd_to(
+                    ViewportId::ROOT,
+                    ViewportCommand::InnerSize(vec2(1.0, 1.0)),
+                );
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
         }
     }
 
@@ -892,7 +996,6 @@ impl App {
                                 };
                                 ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
                             }
-                            #[cfg(not(windows))]
                             if icons::button(
                                 ui,
                                 "capture",
@@ -917,6 +1020,7 @@ impl App {
     }
 
     fn open_settings(&mut self, ctx: &Context) {
+        self.usage_query = None;
         if !self.settings_open {
             self.settings_epoch = self.settings_epoch.wrapping_add(1);
             self.settings_open = true;
@@ -976,21 +1080,20 @@ impl App {
                     ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
                 }
                 ui.add_space(49.0);
-                let nav_width = if cfg!(windows) { 190.0 } else { 406.0 };
+                let nav_width = 406.0;
                 let left = ((ui.available_width() - nav_width) / 2.0).max(0.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 26.0;
                     ui.add_space(left);
                     for (index, title, icon) in [
                         (0, "剪贴板", "stack"),
-                        #[cfg(not(windows))]
                         (2, "截图", "capture"),
                         (1, "快捷键", "keyboard"),
-                        #[cfg(not(windows))]
                         (3, "AI", "assistant"),
                     ] {
                         if preference_tab(ui, title, icon, self.settings_tab == index).clicked() {
                             self.settings_tab = index;
+                            self.usage_query = None;
                             if self.recording_shortcut.take().is_some() {
                                 self.desktop.set_paused(false);
                             }
@@ -1142,9 +1245,9 @@ impl App {
                     self.login_status = self.native.launch_at_login_status();
                 }
             });
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             ui.separator();
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             setting_row(
                 ui,
                 "在 Dock 中显示图标",
@@ -1153,9 +1256,7 @@ impl App {
                     toggle(ui, &mut config.show_dock_icon, "在 Dock 中显示图标");
                 },
             );
-            #[cfg(not(windows))]
             ui.separator();
-            #[cfg(not(windows))]
             setting_row(
                 ui,
                 "配置备份",
@@ -1186,7 +1287,7 @@ impl App {
                     {
                         self.native.choose_config_path(true);
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", windows))]
                     if ui
                         .add_sized(
                             [84.0, 30.0],
@@ -1198,9 +1299,12 @@ impl App {
                         .clicked()
                     {
                         if let Some(dirs) = directories::ProjectDirs::from("io", "Zheye", "折页") {
+                            #[cfg(target_os = "macos")]
                             let _ = std::process::Command::new("open")
                                 .arg(dirs.data_local_dir())
                                 .spawn();
+                            #[cfg(windows)]
+                            crate::win::open_directory(dirs.data_local_dir());
                         }
                     }
                 },
@@ -1327,27 +1431,118 @@ impl App {
                 },
             );
         });
+        #[cfg(windows)]
+        {
+            ui.add_space(12.0);
+            let status = crate::win::oneocr::status();
+            let (ready, status_desc, dir_path) = match &status {
+                crate::win::oneocr::OneOcrStatus::Ready(dir) => (
+                    true,
+                    format!("已就绪（{}）", dir.display()),
+                    dir.clone(),
+                ),
+                crate::win::oneocr::OneOcrStatus::Missing { dir, missing } => (
+                    false,
+                    format!(
+                        "未检测到 {}；未就绪时自动回退系统 OCR",
+                        missing.join("、")
+                    ),
+                    dir.clone(),
+                ),
+            };
+            let copying = self.oneocr_copy_rx.is_some();
+            preference_box(ui, |ui| {
+                setting_row(
+                    ui,
+                    "实验性 · 本机 OneOCR",
+                    &status_desc,
+                    |ui| {
+                        toggle(ui, &mut config.experimental_oneocr, "实验性 OneOCR");
+                    },
+                );
+                ui.separator();
+                setting_row(
+                    ui,
+                    "引擎文件",
+                    "从本机 Win11 截图工具一键提取，或手动放入目录。",
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let btn_text = if copying {
+                            "正在提取…"
+                        } else if ready {
+                            "重新提取"
+                        } else {
+                            "一键提取"
+                        };
+                        let (fill, fg, stroke) = if !ready && !copying {
+                            (theme::on_accent_bg(), theme::accent_ink(), Stroke::NONE)
+                        } else {
+                            (theme::card(), theme::ink(), Stroke::new(1.0, theme::line()))
+                        };
+                        if ui
+                            .add_enabled(
+                                !copying,
+                                Button::new(RichText::new(btn_text).size(13.0).color(fg))
+                                    .min_size(vec2(88.0, 30.0))
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(7),
+                            )
+                            .on_hover_text("自动从本机已安装的 Win11 截图工具复制 3 个 OneOCR 文件到折页目录")
+                            .clicked()
+                        {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let rctx = ui.ctx().clone();
+                            let prefs_id =
+                                ViewportId::from_hash_of(("preferences", self.settings_epoch));
+                            self.oneocr_copy_rx = Some(rx);
+                            self.oneocr_notice = None;
+                            std::thread::spawn(move || {
+                                let res = crate::win::oneocr::copy_from_system()
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(res);
+                                rctx.request_repaint_of(ViewportId::ROOT);
+                                rctx.request_repaint_of(prefs_id);
+                            });
+                        }
+                        if ui
+                            .add_sized(
+                                [82.0, 30.0],
+                                Button::new(RichText::new("打开目录").size(13.0))
+                                    .fill(theme::card())
+                                    .stroke(Stroke::new(1.0, theme::line()))
+                                    .corner_radius(7),
+                            )
+                            .on_hover_text(dir_path.to_string_lossy().as_ref())
+                            .clicked()
+                        {
+                            let _ = std::fs::create_dir_all(&dir_path);
+                            crate::win::open_directory(&dir_path);
+                        }
+                    },
+                );
+            });
+            if let Some((ok, msg)) = &self.oneocr_notice {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(msg)
+                        .size(12.0)
+                        .color(if *ok { theme::success() } else { theme::danger() }),
+                );
+            }
+        }
         self.configure(config);
     }
 
     fn shortcut_preferences(&mut self, ui: &mut Ui) {
         preference_box(ui, |ui| {
             self.shortcut_row(ui, 0, "呼出剪贴板历史", "Alt+Shift+V");
-            #[cfg(not(windows))]
             ui.separator();
-            #[cfg(not(windows))]
             self.shortcut_row(ui, 1, "开始截图", "Alt+Shift+S");
-            #[cfg(not(windows))]
             ui.separator();
-            #[cfg(not(windows))]
             self.shortcut_row(ui, 2, "隐藏/显示所有钉图", "");
         });
         ui.add_space(12.0);
-        #[cfg(windows)]
-        preference_box(ui, |ui| {
-            compact_setting_row(ui, "剪贴板选卡", "双击粘贴到原窗口，回车或 Ctrl+1–9 复制", |_| {});
-        });
-        #[cfg(not(windows))]
         preference_box(ui, |ui| {
             compact_setting_row(
                 ui,
@@ -1363,16 +1558,34 @@ impl App {
                 "截图操作",
                 "复制、另存为、钉图、滚动、调粗细",
                 |ui| {
-                    ui.label(RichText::new("↵   ⌘S   ⌘T   G   [ ]").monospace());
+                    ui.label(
+                        RichText::new(if cfg!(windows) {
+                            "↵   Ctrl+S   Ctrl+T   G   [ ]"
+                        } else {
+                            "↵   ⌘S   ⌘T   G   [ ]"
+                        })
+                        .monospace(),
+                    );
                 },
             );
             ui.separator();
             compact_setting_row(
                 ui,
                 "剪贴板选卡",
-                "复制回剪贴板或钉到桌面",
+                if cfg!(windows) {
+                    "双击粘贴到原窗口，回车复制或钉到桌面"
+                } else {
+                    "复制回剪贴板或钉到桌面"
+                },
                 |ui| {
-                    ui.label(RichText::new("↵   ⌘1–9   ⌘T").monospace());
+                    ui.label(
+                        RichText::new(if cfg!(windows) {
+                            "↵   Ctrl+1–9   Ctrl+T"
+                        } else {
+                            "↵   ⌘1–9   ⌘T"
+                        })
+                        .monospace(),
+                    );
                 },
             );
         });
@@ -1798,7 +2011,6 @@ impl App {
         let count = self.entries.len();
         let mut copy = None;
         let mut favorite = None;
-        #[cfg(not(windows))]
         let mut pin = None;
         let mut assistant = None;
         let mut show_next = false;
@@ -1873,7 +2085,6 @@ impl App {
                         if response.favorite.clicked() {
                             favorite = Some((entry.id, !entry.favorite));
                         }
-                        #[cfg(not(windows))]
                         if response.pin.clicked() {
                             pin = Some(entry.id);
                         }
@@ -1896,7 +2107,6 @@ impl App {
         if let Some((id, op)) = assistant {
             self.send(Job::Assistant(id, op));
         }
-        #[cfg(not(windows))]
         if let Some(id) = pin {
             self.send(Job::Pin(id));
         }
@@ -1945,8 +2155,26 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.sync_theme(&ctx);
+        #[cfg(windows)]
+        if !self.visible {
+            if self.settings_open {
+                self.preferences(&ctx);
+            }
+            self.native.render(&ctx);
+            self.child_viewport_alive = self.native.has_overlays();
+            if self.root_waking_for_overlay {
+                self.root_waking_for_overlay = false;
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(false));
+            }
+            return;
+        }
         let editing_group = self.adding.is_some();
         self.viewer(ui);
+        self.native.render(&ctx);
+        #[cfg(windows)]
+        {
+            self.child_viewport_alive = self.native.has_overlays();
+        }
         if editing_group {
             return;
         }
@@ -1974,6 +2202,7 @@ impl eframe::App for App {
                 self.adding = None;
             } else if self.settings_open {
                 self.settings_open = false;
+                self.usage_query = None;
             } else if !self.search.is_empty() || self.search_open {
                 self.search.clear();
                 self.search_open = false;
@@ -1986,7 +2215,7 @@ impl eframe::App for App {
             }
         }
         if !self.settings_open && !self.ime_composing {
-            if !cfg!(windows) && ctx.input(|input| input.modifiers.command && input.key_pressed(Key::T))
+            if ctx.input(|input| input.modifiers.command && input.key_pressed(Key::T))
                 && let Some(entry) = self
                     .entries
                     .iter()
@@ -2200,7 +2429,6 @@ fn toggle(ui: &mut Ui, on: &mut bool, label: &str) {
 struct CardResponse {
     body: egui::Response,
     favorite: egui::Response,
-    #[cfg(not(windows))]
     pin: egui::Response,
     action: Option<AiAction>,
 }
@@ -2269,7 +2497,7 @@ fn card(
             source
         ));
     }
-    if !cfg!(windows) && entry.kind != Kind::Files {
+    if entry.kind != Kind::Files {
         let at = pos2(right - 74.0, rect.top() + 20.0);
         let r = Rect::from_center_size(at, vec2(26.0, 27.0));
         let click = ui.interact(r, ui.scope_id().with(("ai", entry.id)), Sense::click());
@@ -2364,7 +2592,6 @@ fn card(
             if selected { theme::accent() } else { theme::muted() },
         );
     }
-    #[cfg(not(windows))]
     let pin = {
         let at = pos2(right - 45.0, rect.top() + 20.0);
         let bounds = Rect::from_center_size(at, vec2(25.0, 27.0));
@@ -2378,9 +2605,9 @@ fn card(
         }
         icons::draw(&paint, "pin", at, theme::muted());
         hit.on_hover_text(match entry.kind {
-            Kind::Image => "钉图 · ⌘T",
-            Kind::Files => "钉文件 · ⌘T",
-            Kind::Text => "钉为便签 · ⌘T",
+            Kind::Image => if cfg!(windows) { "钉图 · Ctrl+T" } else { "钉图 · ⌘T" },
+            Kind::Files => if cfg!(windows) { "钉文件 · Ctrl+T" } else { "钉文件 · ⌘T" },
+            Kind::Text => if cfg!(windows) { "钉为便签 · Ctrl+T" } else { "钉为便签 · ⌘T" },
         })
     };
     CardResponse {
@@ -2390,7 +2617,6 @@ fn card(
         } else {
             "收藏"
         }),
-        #[cfg(not(windows))]
         pin,
         action,
     }
@@ -2706,9 +2932,9 @@ fn model_input(
         .desired_width(edit.width())
         .frame(Frame::NONE)
         .show(&mut input);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let response = paste_menu(&input, value, output, false);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let response = output.response.response;
     let mut changed = response.changed();
     if button.clicked() {
@@ -3029,12 +3255,18 @@ impl App {
         ai_segments(ui, &mut self.ai_tab);
         ui.add_space(10.);
         if self.ai_tab == 3 {
+            let mut force_refresh = false;
             preference_box(ui, |ui| {
-                crate::usage::view(ui, &mut self.usage_filter, self.usage_page.as_ref());
+                force_refresh =
+                    crate::usage::view(ui, &mut self.usage_filter, self.usage_page.as_ref());
             });
-            if self.usage_query != Some(self.usage_filter) {
+            if force_refresh || self.usage_query != Some(self.usage_filter) {
                 self.usage_query = Some(self.usage_filter);
                 self.send(Job::Usage(self.usage_filter));
+            }
+            if let Some(error) = &self.usage_error {
+                ui.add_space(6.);
+                ui.label(RichText::new(error).size(12.).color(theme::danger()));
             }
             return;
         }
@@ -3496,6 +3728,25 @@ impl App {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                let any_custom = AiAction::EDITABLE
+                    .into_iter()
+                    .any(|a| self.ai.prompt_mut(a).as_str() != a.default_prompt());
+                if ui
+                    .add_enabled(
+                        any_custom,
+                        Button::new("全部恢复默认")
+                            .fill(theme::card())
+                            .stroke(Stroke::new(1., theme::line())),
+                    )
+                    .on_hover_text("将全部 5 项 AI 任务的提示词恢复为最新默认模板")
+                    .clicked()
+                {
+                    for action in AiAction::EDITABLE {
+                        *self.ai.prompt_mut(action) = action.default_prompt().into();
+                    }
+                    self.ai_status.clear();
+                }
                 let original = self.prompt_action.default_prompt();
                 let prompt = self.ai.prompt_mut(self.prompt_action);
                 if ui
@@ -3505,6 +3756,7 @@ impl App {
                             .fill(theme::card())
                             .stroke(Stroke::new(1., theme::line())),
                     )
+                    .on_hover_text("仅将当前选中任务的提示词恢复为默认模板")
                     .clicked()
                 {
                     *prompt = original.into();
@@ -3534,9 +3786,9 @@ impl App {
                             .frame(Frame::NONE)
                             .hint_text("留空使用默认提示词")
                             .show(ui);
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", windows))]
                         let response = paste_menu(ui, prompt, output, true);
-                        #[cfg(not(target_os = "macos"))]
+                        #[cfg(not(any(target_os = "macos", windows)))]
                         let response = output.response.response;
                         if response.changed() {
                             self.ai_status.clear();
@@ -3549,6 +3801,38 @@ impl App {
                 .size(12.5)
                 .color(theme::muted()),
         );
+        #[cfg(windows)]
+        {
+            ui.add_space(10.);
+            ui.separator();
+            let mut ocr_first = self.config.experimental_ocr_before_ai;
+            let engine_hint = if self.config.experimental_oneocr
+                && matches!(
+                    crate::win::oneocr::status(),
+                    crate::win::oneocr::OneOcrStatus::Ready(_)
+                ) {
+                "图片翻译、提取、总结时先用本机 OneOCR 取字再调用文本模型（提速省 Token，无文字时自动回退读图）。"
+            } else {
+                "图片翻译、提取、总结时先用本机 OCR 取字再调用文本模型（建议在「截图」页开启 OneOCR，无文字时自动回退读图）。"
+            };
+            form_row(
+                ui,
+                "实验性 · 图片先本地 OCR 再调 AI",
+                engine_hint,
+                46.,
+                14.5,
+                12.,
+                |ui| {
+                    toggle(ui, &mut ocr_first, "图片先本地 OCR 再调 AI");
+                },
+            );
+            if ocr_first != self.config.experimental_ocr_before_ai {
+                self.configure(Config {
+                    experimental_ocr_before_ai: ocr_first,
+                    ..self.config.clone()
+                });
+            }
+        }
     }
 }
 fn ai_input(value: &mut String, hint: &'static str, secret: bool) -> impl egui::Widget {
@@ -3565,15 +3849,15 @@ fn ai_input(value: &mut String, hint: &'static str, secret: bool) -> impl egui::
                     .stroke(Stroke::new(1., theme::line())),
             )
             .show(ui);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         return paste_menu(ui, value, output, false);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         output.response.response
     }
 }
 
 // Immediate preference viewports don't process eframe's RequestPaste command.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn paste_menu(
     ui: &Ui,
     value: &mut String,
@@ -3587,7 +3871,10 @@ fn paste_menu(
     let mut response = output.response.response;
     let mut paste = false;
     response.context_menu(|ui| {
-        if ui.add(Button::new("粘贴").shortcut_text("⌘V")).clicked() {
+        if ui
+            .add(Button::new("粘贴").shortcut_text(if cfg!(windows) { "Ctrl+V" } else { "⌘V" }))
+            .clicked()
+        {
             paste = true;
             ui.close();
         }

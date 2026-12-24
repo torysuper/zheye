@@ -57,6 +57,7 @@ pub enum Event {
     Assistant(Snapshot, AiAction),
     UsageChanged,
     Usage(crate::usage::Page),
+    UsageError(String),
     Source(String, Option<ColorImage>),
     Exported(PathBuf, Option<Snapshot>),
     Thumb(i64, Option<ColorImage>),
@@ -284,11 +285,14 @@ fn handle(store: &mut Store, job: Job) -> Result<Event> {
             Event::Pin(snapshot)
         }
         Job::Assistant(id, op) => Event::Assistant(store.load(id)?, op),
-        Job::RecordUsage(row) => {
-            store.record_usage(row)?;
-            Event::UsageChanged
-        }
-        Job::Usage(filter) => Event::Usage(store.usage_page(filter)?),
+        Job::RecordUsage(row) => match store.record_usage(row) {
+            Ok(()) => Event::UsageChanged,
+            Err(error) => Event::UsageError(format!("用量记录写入失败：{error:#}")),
+        },
+        Job::Usage(filter) => match store.usage_page(filter) {
+            Ok(page) => Event::Usage(page),
+            Err(error) => Event::UsageError(format!("用量记录读取失败：{error:#}")),
+        },
         Job::Source(source) => {
             let icon = crate::native_ui::source_icon(&source);
             Event::Source(source, icon)

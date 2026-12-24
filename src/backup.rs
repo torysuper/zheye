@@ -66,6 +66,8 @@ pub fn export_json(config: &Config, api_key: Option<&str>) -> String {
   \"export_format\": {},\n\
   \"filename_template\": {},\n\
   \"screenshot_history\": {},\n\
+  \"experimental_oneocr\": {},\n\
+  \"experimental_ocr_before_ai\": {},\n\
   \"api_key\": {},\n\
   \"ai\": {{\n\
     \"provider\": {},\n\
@@ -89,6 +91,8 @@ pub fn export_json(config: &Config, api_key: Option<&str>) -> String {
         escape_json(config.export_format.extension()),
         escape_json(&config.filename_template),
         config.screenshot_history,
+        config.experimental_oneocr,
+        config.experimental_ocr_before_ai,
         opt_str(api_key.filter(|s| !s.is_empty())),
         escape_json(&config.ai.provider),
         escape_json(&config.ai.endpoint),
@@ -330,6 +334,12 @@ pub fn import_json(input: &str, base: &Config) -> Result<(Config, Option<String>
     }
     if let Some(Val::Bool(b)) = root.get("show_dock_icon") {
         config.show_dock_icon = *b;
+    }
+    if let Some(Val::Bool(b)) = root.get("experimental_oneocr") {
+        config.experimental_oneocr = *b;
+    }
+    if let Some(Val::Bool(b)) = root.get("experimental_ocr_before_ai") {
+        config.experimental_ocr_before_ai = *b;
     }
     if let Some(Val::Bool(b)) = root.get("capture_history") {
         config.capture_history = *b;

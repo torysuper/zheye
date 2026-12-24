@@ -78,7 +78,8 @@ pub fn format_count(count: Option<i64>) -> String {
     out
 }
 
-pub fn view(ui: &mut Ui, filter: &mut Filter, data: Option<&Page>) {
+pub fn view(ui: &mut Ui, filter: &mut Filter, data: Option<&Page>) -> bool {
+    let mut refresh = false;
     let p = theme::palette();
     ui.set_min_width(ui.available_width());
     ui.set_min_height(292.);
@@ -108,6 +109,7 @@ pub fn view(ui: &mut Ui, filter: &mut Filter, data: Option<&Page>) {
             );
             if resp.clicked() {
                 *filter = Filter { days, page: 0 };
+                refresh = true;
             }
         }
         if let Some(page) = data.filter(|p| p.filter == *filter) {
@@ -122,7 +124,7 @@ pub fn view(ui: &mut Ui, filter: &mut Filter, data: Option<&Page>) {
     });
     let Some(page) = data.filter(|p| p.filter == *filter) else {
         ui.label(RichText::new("正在读取用量…").color(p.muted));
-        return;
+        return refresh;
     };
     let width = ui.available_width();
     let (summary, _) = ui.allocate_exact_size(vec2(width, 60.), Sense::hover());
@@ -294,4 +296,5 @@ pub fn view(ui: &mut Ui, filter: &mut Filter, data: Option<&Page>) {
             }
         });
     });
+    refresh
 }

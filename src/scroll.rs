@@ -94,7 +94,7 @@ fn shift(a: &[Row], b: &[Row], fixed: Option<(usize, usize)>) -> Option<(isize, 
 }
 
 #[derive(Default)]
-struct Document {
+pub struct Document {
     width: usize,
     height: usize,
     fixed: Option<(usize, usize)>,
@@ -106,7 +106,12 @@ struct Document {
 }
 
 impl Document {
-    fn push(&mut self, pixels: Vec<u8>, w: usize, h: usize) -> i32 {
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.strip.is_empty()
+    }
+
+    pub fn push(&mut self, pixels: Vec<u8>, w: usize, h: usize) -> i32 {
         if w < 32 || h < 64 || w * h > PIXELS || h > ROWS {
             return -2;
         }
@@ -171,7 +176,7 @@ impl Document {
         self.previous = next;
         1
     }
-    fn render(&mut self, limit: usize) -> (usize, usize, usize) {
+    pub fn render(&mut self, limit: usize) -> (usize, usize, usize) {
         let (top, bottom) = self.fixed.unwrap_or_default();
         let height = self.height + self.cursor.abs_diff(self.origin);
         let start = self.cursor.min(self.origin);
@@ -206,6 +211,11 @@ impl Document {
             }
         }
         (w, h, height)
+    }
+
+    #[allow(dead_code)]
+    pub fn rendered_bgra(&self) -> &[u8] {
+        &self.output
     }
 }
 

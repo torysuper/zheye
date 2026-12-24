@@ -44,7 +44,12 @@ pub fn cursor_screen() -> Option<Screen> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn cursor_screen() -> Option<Screen> {
+    crate::win::cursor_screen()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn cursor_screen() -> Option<Screen> {
     None
 }
@@ -115,15 +120,22 @@ pub fn filename_parts(ms: i64) -> [String; 6] {
             }
         }
     }
-    let _ = ms;
-    [
-        "2026".into(),
-        "01".into(),
-        "01".into(),
-        "00".into(),
-        "00".into(),
-        "00".into(),
-    ]
+    #[cfg(windows)]
+    {
+        return crate::win::filename_parts(ms);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ms;
+        [
+            "2026".into(),
+            "01".into(),
+            "01".into(),
+            "00".into(),
+            "00".into(),
+            "00".into(),
+        ]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -161,18 +173,13 @@ impl Desktop {
         let tray = (|| -> anyhow::Result<_> {
             let menu = Menu::new();
             let open = MenuItem::new("剪贴板历史", true, None);
-            #[cfg(not(windows))]
             let capture = MenuItem::new("屏幕截图", true, None);
             let settings = MenuItem::new("偏好设置…", true, None);
             let separator = PredefinedMenuItem::separator();
             let quit = MenuItem::new("退出折页", true, None);
-            #[cfg(windows)]
-            menu.append_items(&[&open, &settings, &separator, &quit])?;
-            #[cfg(not(windows))]
             menu.append_items(&[&open, &capture, &settings, &separator, &quit])?;
             let bindings = [
                 (open.id().clone(), Action::Toggle),
-                #[cfg(not(windows))]
                 (capture.id().clone(), Action::Capture),
                 (settings.id().clone(), Action::Settings),
                 (quit.id().clone(), Action::Quit),
@@ -262,10 +269,6 @@ impl Desktop {
 
     pub fn shortcut(&self, index: usize, option: &str) -> anyhow::Result<()> {
         use anyhow::{Context as _, bail};
-        #[cfg(windows)]
-        if index != 0 {
-            return Ok(());
-        }
         let Some(manager) = &self.hotkeys else {
             bail!("无法注册系统快捷键")
         };

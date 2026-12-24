@@ -1,6 +1,8 @@
 use std::{io::Cursor, path::PathBuf};
 
-use crate::model::{FILE_URL, MAX_CLIP_BYTES, PNG, Representation, Snapshot, TEXT, decode_image};
+use crate::model::{
+    FILE_URL, HTML, MAX_CLIP_BYTES, PNG, RTF, Representation, Snapshot, TEXT, decode_image,
+};
 use anyhow::{Context, Result, ensure};
 use clipboard_win::{
     Clipboard as Guard,
@@ -102,7 +104,11 @@ fn dib_from_image(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 enum Payload<'a> {
-    Text(String),
+    Text {
+        text: String,
+        html: Option<(u32, &'a [u8])>,
+        rtf: Option<(u32, &'a [u8])>,
+    },
     Files(Vec<String>),
     Image {
         dib: Vec<u8>,
@@ -133,7 +139,15 @@ impl<'a> Payload<'a> {
         }
         let text = clip.plain_text();
         ensure!(!text.is_empty() && !text.contains('\0'), "没有可写入的文本");
-        Ok(Self::Text(text))
+        let html = clip
+            .representations()
+            .find(|p| p.format == HTML)
+            .and_then(|p| format("HTML Format").ok().map(|id| (id, p.data.as_slice())));
+        let rtf = clip
+            .representations()
+            .find(|p| p.format == RTF)
+            .and_then(|p| format("Rich Text Format").ok().map(|id| (id, p.data.as_slice())));
+        Ok(Self::Text { text, html, rtf })
     }
 }
 
@@ -146,6 +160,12 @@ impl Clipboard {
         Self {
             observed: raw::seq_num(),
         }
+    }
+
+    pub fn paste_text() -> Option<String> {
+        clipboard_win::get_clipboard_string()
+            .ok()
+            .filter(|s| !s.is_empty())
     }
 
     pub fn reset_observation(&mut self) {
@@ -194,11 +214,54 @@ impl Clipboard {
             check_size(CF_UNICODETEXT)?;
             let mut data = Vec::new();
             raw::get_string(&mut data)?;
-            Snapshot::local(TEXT, data)
+            let mut parts = vec![Representation {
+                format: TEXT.into(),
+                data,
+            }];
+            if let Ok(html_fmt) = format("HTML Format")
+                && raw::is_format_avail(html_fmt)
+                && let Ok(html_bytes) = bytes(html_fmt)
+                && !html_bytes.is_empty()
+            {
+                parts.push(Representation {
+                    format: HTML.into(),
+                    data: html_bytes,
+                });
+            }
+            if let Ok(rtf_fmt) = format("Rich Text Format")
+                && raw::is_format_avail(rtf_fmt)
+                && let Ok(rtf_bytes) = bytes(rtf_fmt)
+                && !rtf_bytes.is_empty()
+            {
+                parts.push(Representation {
+                    format: RTF.into(),
+                    data: rtf_bytes,
+                });
+            }
+            Snapshot {
+                items: vec![parts],
+                ..Snapshot::default()
+            }
         } else {
             return Ok(None);
         };
-        clip.source = None;
+        let (owner, inferred) = unsafe {
+            let own = windows_sys::Win32::System::DataExchange::GetClipboardOwner();
+            if !own.is_null() {
+                (own, false)
+            } else {
+                (
+                    windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow(),
+                    true,
+                )
+            }
+        };
+        if let Some((name, _)) = crate::win::process_info_for_hwnd(owner) {
+            clip.source = Some(name);
+            clip.source_inferred = inferred;
+        } else {
+            clip.source = None;
+        }
         ensure!(clip.bytes() <= MAX_CLIP_BYTES, "剪贴板内容超过 64 MiB");
         Ok((clip.bytes() > 0).then_some(clip))
     }
@@ -217,7 +280,15 @@ impl Clipboard {
                     raw::set_without_clear(id, data)?;
                 }
             }
-            Payload::Text(text) => raw::set_string(&text)?,
+            Payload::Text { text, html, rtf } => {
+                raw::set_string(&text)?;
+                if let Some((id, data)) = html {
+                    let _ = raw::set_without_clear(id, data);
+                }
+                if let Some((id, data)) = rtf {
+                    let _ = raw::set_without_clear(id, data);
+                }
+            }
         }
         raw::set_without_clear(marker, &[1])?;
         self.reset_observation();
@@ -245,7 +316,7 @@ mod tests {
         let clip = Snapshot::local(TEXT, text.as_bytes().to_vec());
         let id = crate::store::Store::open(dir.path())?.insert(&clip)?;
         let saved = crate::store::Store::open(dir.path())?.load(id)?;
-        assert!(matches!(Payload::prepare(&saved)?, Payload::Text(s) if s == text));
+        assert!(matches!(Payload::prepare(&saved)?, Payload::Text { text: s, .. } if s == text));
         assert!(Payload::prepare(&Snapshot::default()).is_err());
         Ok(())
     }

@@ -9,6 +9,7 @@ mod credentials;
 mod desktop;
 mod generation;
 mod icons;
+mod json;
 mod model;
 mod native_ui;
 mod screenshot;
