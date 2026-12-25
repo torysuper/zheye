@@ -39,6 +39,26 @@ struct TabPress {
     moved: bool,
 }
 
+enum UpdateUiState {
+    Idle {
+        last_checked: Option<Instant>,
+        message: Option<(bool, String)>,
+    },
+    Checking {
+        silent: bool,
+        rx: std::sync::mpsc::Receiver<Result<crate::updater::UpdateCheck, String>>,
+    },
+    Available {
+        info: crate::updater::ReleaseInfo,
+        error: Option<String>,
+    },
+    Downloading {
+        info: crate::updater::ReleaseInfo,
+        progress: std::sync::Arc<crate::updater::DownloadProgress>,
+        rx: std::sync::mpsc::Receiver<Result<crate::updater::ApplyOutcome, String>>,
+    },
+}
+
 pub struct App {
     #[cfg(windows)]
     panel: crate::win::Panel,
@@ -94,6 +114,7 @@ pub struct App {
     stored_key: bool,
     ai_status: String,
     clipboard_notice: Option<String>,
+    update_state: UpdateUiState,
     #[cfg(windows)]
     oneocr_notice: Option<(bool, String)>,
     #[cfg(windows)]
@@ -178,6 +199,10 @@ impl App {
             stored_key: false,
             ai_status: String::new(),
             clipboard_notice: None,
+            update_state: UpdateUiState::Idle {
+                last_checked: None,
+                message: None,
+            },
             #[cfg(windows)]
             oneocr_notice: None,
             #[cfg(windows)]
@@ -777,6 +802,7 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.visibility(ctx, false);
         }
+        self.poll_updater(ctx);
         #[cfg(windows)]
         {
             if let Some(rx) = &self.oneocr_copy_rx
@@ -1022,6 +1048,11 @@ impl App {
     fn open_settings(&mut self, ctx: &Context) {
         self.usage_query = None;
         self.login_status = self.native.launch_at_login_status();
+        if let UpdateUiState::Idle { last_checked, .. } = &self.update_state
+            && last_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(1800))
+        {
+            self.start_update_check(ctx, true);
+        }
         if !self.settings_open {
             self.settings_epoch = self.settings_epoch.wrapping_add(1);
             self.settings_open = true;
@@ -1319,8 +1350,274 @@ impl App {
                     }
                 },
             );
+            ui.separator();
+            self.update_preferences_row(ui);
         });
         self.configure(config);
+    }
+
+    fn start_update_check(&mut self, ctx: &Context, silent: bool) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rctx = ctx.clone();
+        let prefs_id = ViewportId::from_hash_of(("preferences", self.settings_epoch));
+        self.update_state = UpdateUiState::Checking { silent, rx };
+        std::thread::spawn(move || {
+            let res = crate::updater::check_latest_release().map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            rctx.request_repaint_of(ViewportId::ROOT);
+            rctx.request_repaint_of(prefs_id);
+        });
+    }
+
+    fn start_update_download(&mut self, ctx: &Context, info: crate::updater::ReleaseInfo) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let progress = crate::updater::DownloadProgress::new();
+        let progress_bg = std::sync::Arc::clone(&progress);
+        let info_bg = info.clone();
+        let rctx = ctx.clone();
+        let prefs_id = ViewportId::from_hash_of(("preferences", self.settings_epoch));
+        self.update_state = UpdateUiState::Downloading { info, progress, rx };
+        std::thread::spawn(move || {
+            let res = crate::updater::download_verify_and_apply(&info_bg, &progress_bg)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            rctx.request_repaint_of(ViewportId::ROOT);
+            rctx.request_repaint_of(prefs_id);
+        });
+    }
+
+    fn poll_updater(&mut self, ctx: &Context) {
+        let mut next_state: Option<UpdateUiState> = None;
+        let mut quit_for_update = false;
+        match &self.update_state {
+            UpdateUiState::Checking { silent, rx } => {
+                if let Ok(res) = rx.try_recv() {
+                    let silent = *silent;
+                    next_state = Some(match res {
+                        Ok(crate::updater::UpdateCheck::UpToDate) => UpdateUiState::Idle {
+                            last_checked: Some(Instant::now()),
+                            message: (!silent).then(|| {
+                                (
+                                    true,
+                                    format!(
+                                        "当前已是最新版本（v{}）",
+                                        crate::updater::CURRENT_VERSION
+                                    ),
+                                )
+                            }),
+                        },
+                        Ok(crate::updater::UpdateCheck::Available(info)) => {
+                            UpdateUiState::Available { info, error: None }
+                        }
+                        Err(err) => UpdateUiState::Idle {
+                            last_checked: Some(Instant::now()),
+                            message: (!silent).then_some((false, err)),
+                        },
+                    });
+                }
+            }
+            UpdateUiState::Downloading { info, rx, .. } => {
+                if let Ok(res) = rx.try_recv() {
+                    match res {
+                        Ok(crate::updater::ApplyOutcome::ReplacedInPlace(exe)) => {
+                            match crate::updater::spawn_restarted_executable(&exe) {
+                                Ok(()) => quit_for_update = true,
+                                Err(err) => {
+                                    next_state = Some(UpdateUiState::Available {
+                                        info: info.clone(),
+                                        error: Some(format!("已更新文件但重启失败：{err}")),
+                                    });
+                                }
+                            }
+                        }
+                        Ok(crate::updater::ApplyOutcome::ElevatedHelperLaunched) => {
+                            quit_for_update = true;
+                        }
+                        Err(err) => {
+                            next_state = Some(UpdateUiState::Available {
+                                info: info.clone(),
+                                error: Some(err),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(st) = next_state {
+            self.update_state = st;
+            if self.settings_open {
+                let prefs_id = ViewportId::from_hash_of(("preferences", self.settings_epoch));
+                ctx.request_repaint_of(prefs_id);
+            }
+        }
+        if quit_for_update {
+            self.visible = false;
+            self.desktop.has_tray = false;
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+        }
+    }
+
+    fn update_preferences_row(&mut self, ui: &mut Ui) {
+        let cur = crate::updater::CURRENT_VERSION;
+        let mut do_check = false;
+        let mut do_download: Option<crate::updater::ReleaseInfo> = None;
+        let mut open_url: Option<String> = None;
+
+        let detail = match &self.update_state {
+            UpdateUiState::Idle {
+                message: Some((_, msg)),
+                ..
+            } => msg.clone(),
+            UpdateUiState::Idle { message: None, .. } => {
+                format!("当前版本 v{cur} · 从 GitHub Release 检查与更新。")
+            }
+            UpdateUiState::Checking { .. } => {
+                format!("当前版本 v{cur} · 正在检查新版本…")
+            }
+            UpdateUiState::Available { info, error } => match error {
+                Some(err) => format!("发现新版本 v{} · {err}", info.version),
+                None => format!("发现新版本 v{}（当前 v{cur}）", info.version),
+            },
+            UpdateUiState::Downloading { info, progress, .. } => {
+                let (done, total) = progress.snapshot();
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+                if total > 0 {
+                    format!(
+                        "正在下载并校验 v{}… {:.1} / {:.1} MB",
+                        info.version,
+                        done as f64 / 1_048_576.0,
+                        total as f64 / 1_048_576.0
+                    )
+                } else {
+                    format!(
+                        "正在下载并校验 v{}… {:.1} MB",
+                        info.version,
+                        done as f64 / 1_048_576.0
+                    )
+                }
+            }
+        };
+
+        setting_row(ui, "版本与更新", &detail, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            match &self.update_state {
+                UpdateUiState::Available { info, .. } => {
+                    let can_auto = crate::updater::supports_in_place_update()
+                        && info.asset_url.is_some()
+                        && info.sums_url.is_some();
+
+                    if can_auto {
+                        if ui
+                            .add_sized(
+                                [96.0, 30.0],
+                                Button::new(
+                                    RichText::new(format!("更新 v{}", info.version))
+                                        .size(13.0)
+                                        .color(theme::accent_ink()),
+                                )
+                                .fill(theme::on_accent_bg())
+                                .stroke(Stroke::NONE)
+                                .corner_radius(7),
+                            )
+                            .on_hover_text("自动下载、校验 SHA-256 并原地替换重启")
+                            .clicked()
+                        {
+                            do_download = Some(info.clone());
+                        }
+                        if ui
+                            .add_sized(
+                                [80.0, 30.0],
+                                Button::new(RichText::new("发行说明").size(13.0))
+                                    .fill(theme::card())
+                                    .stroke(Stroke::new(1.0, theme::line()))
+                                    .corner_radius(7),
+                            )
+                            .clicked()
+                        {
+                            open_url = Some(info.html_url.clone());
+                        }
+                    } else if ui
+                        .add_sized(
+                            [96.0, 30.0],
+                            Button::new(
+                                RichText::new("前往下载")
+                                    .size(13.0)
+                                    .color(theme::accent_ink()),
+                            )
+                            .fill(theme::on_accent_bg())
+                            .stroke(Stroke::NONE)
+                            .corner_radius(7),
+                        )
+                        .clicked()
+                    {
+                        open_url = Some(info.html_url.clone());
+                    }
+                }
+                UpdateUiState::Downloading { info, .. } => {
+                    ui.add_enabled(
+                        false,
+                        Button::new(RichText::new("更新中…").size(13.0))
+                            .min_size(vec2(88.0, 30.0))
+                            .fill(theme::card())
+                            .stroke(Stroke::new(1.0, theme::line()))
+                            .corner_radius(7),
+                    );
+                    if ui
+                        .add_sized(
+                            [80.0, 30.0],
+                            Button::new(RichText::new("下载页").size(13.0))
+                                .fill(theme::card())
+                                .stroke(Stroke::new(1.0, theme::line()))
+                                .corner_radius(7),
+                        )
+                        .clicked()
+                    {
+                        open_url = Some(info.html_url.clone());
+                    }
+                }
+                state => {
+                    let checking = matches!(state, UpdateUiState::Checking { .. });
+                    let label = if checking { "检查中…" } else { "检查更新" };
+                    if ui
+                        .add_enabled(
+                            !checking,
+                            Button::new(RichText::new(label).size(13.0))
+                                .min_size(vec2(88.0, 30.0))
+                                .fill(theme::card())
+                                .stroke(Stroke::new(1.0, theme::line()))
+                                .corner_radius(7),
+                        )
+                        .clicked()
+                    {
+                        do_check = true;
+                    }
+                    if ui
+                        .add_sized(
+                            [80.0, 30.0],
+                            Button::new(RichText::new("发行页").size(13.0))
+                                .fill(theme::card())
+                                .stroke(Stroke::new(1.0, theme::line()))
+                                .corner_radius(7),
+                        )
+                        .clicked()
+                    {
+                        open_url = Some(crate::updater::RELEASES_PAGE_URL.to_owned());
+                    }
+                }
+            }
+        });
+
+        let uctx = ui.ctx().clone();
+        if do_check {
+            self.start_update_check(&uctx, false);
+        }
+        if let Some(info) = do_download {
+            self.start_update_download(&uctx, info);
+        }
+        if let Some(url) = open_url {
+            crate::updater::open_release_page(&url);
+        }
     }
 
     fn screenshot_preferences(&mut self, ui: &mut Ui) {

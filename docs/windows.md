@@ -64,3 +64,9 @@ mise.exe -E windows run windows-build
 ~~~powershell
 mise.exe -E windows exec -- cargo test --release --locked windows_clipboard_round_trip -- --ignored
 ~~~
+
+## 打包分发与自动更新
+
+- **本地一键打分发包**：运行 `powershell -ExecutionPolicy Bypass -File packaging\bundle-windows.ps1`，会自动完成单测、纯静态 CRT 构建（零 VC++ 运行库依赖、内嵌 `.ico` 图标与版本信息），并在 `target\dist\` 下生成干净的 `zheye-windows-x64.exe`、`zheye-windows-x64.zip`（不含本机 `ocr\` 目录）和 `SHA256SUMS.txt`。
+- **GitHub 自动打包发版**：更新 `Cargo.toml` 的 `version` 后推送 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`），`.github/workflows/release.yml` 会自动构建并发布 Windows 与 macOS 安装包及 `SHA256SUMS.txt`。
+- **应用内一键更新**：「偏好设置 → 剪贴板 → 版本与更新」支持检查最新 GitHub Release、自动下载 `zheye-windows-x64.exe`、校验 `SHA-256` 哈希并原地热替换重启。
