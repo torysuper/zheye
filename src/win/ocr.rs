@@ -14,6 +14,7 @@ use crate::json::{self, Value};
 
 unsafe extern "C" {
     fn zheye_win_ocr_max_dimension() -> u32;
+    fn zheye_win_ocr_has_cjk() -> i32;
     fn zheye_win_ocr_rgba(
         rgba: *const u8,
         width: u32,
@@ -719,11 +720,17 @@ mod tests {
         let t = std::time::Instant::now();
         let res = recognize_rgba(&img).expect("Windows OCR should succeed");
         let elapsed_ms = t.elapsed().as_millis();
+        let cjk = unsafe { zheye_win_ocr_has_cjk() } != 0;
         let text = res.all_text();
-        eprintln!("WinRT OCR took {elapsed_ms}ms: {text:?}");
+        eprintln!("WinRT OCR took {elapsed_ms}ms (cjk={cjk}): {text:?}");
         assert!(
-            text.contains("折页截图") && text.contains("2026"),
+            text.contains("Hello") && text.contains("2026"),
             "unexpected OCR text: {text:?}"
         );
+        // English-only CI runners (windows-latest) have no Chinese OCR language pack,
+        // so only enforce CJK recognition when a Chinese recognizer is installed.
+        if cjk {
+            assert!(text.contains("折页截图"), "unexpected OCR text: {text:?}");
+        }
     }
 }

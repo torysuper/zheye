@@ -122,6 +122,27 @@ extern "C" uint32_t zheye_win_ocr_max_dimension() {
     }
 }
 
+// Returns 1 when the system has a Chinese OCR language pack installed (used by tests to
+// decide whether CJK recognition can be asserted; English-only CI runners lack it).
+extern "C" int zheye_win_ocr_has_cjk() {
+    try {
+        try {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        } catch (const winrt::hresult_error&) {
+            // Apartment already initialized on this thread.
+        }
+        for (const auto& lang : OcrEngine::AvailableRecognizerLanguages()) {
+            std::string tag = hstring_to_utf8(lang.LanguageTag());
+            if (tag.rfind("zh", 0) == 0) {
+                return 1;
+            }
+        }
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
 extern "C" int zheye_win_ocr_rgba(
     const uint8_t* rgba,
     uint32_t width,
