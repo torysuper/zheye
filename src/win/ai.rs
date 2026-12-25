@@ -501,6 +501,157 @@ fn winhttp_request(
     result
 }
 
+/// HTTPS (or loopback in tests) GET request that safely follows HTTPS->HTTPS redirects
+/// (used for GitHub Release API and `objects.githubusercontent.com` asset downloads).
+pub fn http_get_redirectable(
+    url: &url::Url,
+    headers: &[(&str, String)],
+    timeout_secs: u32,
+    max_bytes: usize,
+    on_progress: Option<&dyn Fn(u64, u64)>,
+) -> Result<(u16, Vec<u8>)> {
+    let session = shared_session()?;
+    let host_str = url.host_str().context("地址缺少主机名")?;
+    let clean_host = host_str.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default().unwrap_or(443);
+    let is_https = url.scheme() == "https";
+    let mut path_and_query = url.path().to_owned();
+    if path_and_query.is_empty() {
+        path_and_query.push('/');
+    }
+    if let Some(q) = url.query() {
+        path_and_query.push('?');
+        path_and_query.push_str(q);
+    }
+
+    let w_host = super::wide(clean_host);
+    let w_method = super::wide("GET");
+    let w_path = super::wide(&path_and_query);
+
+    let connect = unsafe { WinHttpConnect(session, w_host.as_ptr(), port, 0) };
+    if connect.is_null() {
+        bail!("连接更新服务器失败");
+    }
+    let flags = if is_https { WINHTTP_FLAG_SECURE } else { 0 };
+    let request = unsafe {
+        WinHttpOpenRequest(
+            connect,
+            w_method.as_ptr(),
+            w_path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            flags,
+        )
+    };
+    if request.is_null() {
+        unsafe { WinHttpCloseHandle(connect) };
+        bail!("无法创建网络请求");
+    }
+
+    let result = (|| -> Result<(u16, Vec<u8>)> {
+        unsafe {
+            let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+            WinHttpSetOption(
+                request,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&raw const redirect_policy).cast(),
+                4,
+            );
+            let timeout_ms = (timeout_secs.clamp(5, 600) as i32) * 1000;
+            WinHttpSetTimeouts(request, 10_000, 15_000, timeout_ms, timeout_ms);
+            for (k, v) in headers {
+                let line = super::wide(&format!("{k}: {v}\r\n"));
+                WinHttpAddRequestHeaders(
+                    request,
+                    line.as_ptr(),
+                    u32::MAX,
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                );
+            }
+            if WinHttpSendRequest(request, null(), 0, null_mut(), 0, 0, 0) == 0 {
+                bail!("请求发送失败：{}", std::io::Error::last_os_error());
+            }
+            if WinHttpReceiveResponse(request, null_mut()) == 0 {
+                bail!("等待服务器响应失败：{}", std::io::Error::last_os_error());
+            }
+            let mut status: u32 = 0;
+            let mut status_len: u32 = 4;
+            WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&raw mut status).cast(),
+                &mut status_len,
+                null_mut(),
+            );
+            let mut content_len_buf = [0u16; 32];
+            let mut cl_bytes = (content_len_buf.len() * 2) as u32;
+            let total_hint = if WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                null(),
+                content_len_buf.as_mut_ptr().cast(),
+                &mut cl_bytes,
+                null_mut(),
+            ) != 0
+            {
+                super::from_wide_nul(&content_len_buf[..(cl_bytes as usize / 2).min(32)])
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
+            let mut out = if total_hint > 0 && (total_hint as usize) <= max_bytes {
+                Vec::with_capacity(total_hint as usize)
+            } else {
+                Vec::new()
+            };
+            loop {
+                let mut avail: u32 = 0;
+                if WinHttpQueryDataAvailable(request, &mut avail) == 0 {
+                    bail!("读取下载数据失败");
+                }
+                if avail == 0 {
+                    break;
+                }
+                let to_read = (avail as usize).min(65536);
+                if out.len() + to_read > max_bytes {
+                    bail!("下载文件体积超出安全上限");
+                }
+                let old_len = out.len();
+                out.resize(old_len + to_read, 0);
+                let mut read: u32 = 0;
+                if WinHttpReadData(
+                    request,
+                    out[old_len..].as_mut_ptr().cast(),
+                    to_read as u32,
+                    &mut read,
+                ) == 0
+                {
+                    bail!("读取下载块失败");
+                }
+                out.truncate(old_len + read as usize);
+                if let Some(cb) = on_progress {
+                    cb(out.len() as u64, total_hint);
+                }
+                if read == 0 {
+                    break;
+                }
+            }
+            Ok((status as u16, out))
+        }
+    })();
+
+    unsafe {
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+    }
+    result
+}
+
 pub fn list_models_async(
     ticket: u64,
     endpoint: String,
