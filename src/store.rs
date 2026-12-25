@@ -98,7 +98,7 @@ impl Store {
                  characters INTEGER NOT NULL, file_count INTEGER NOT NULL,
                  width INTEGER, height INTEGER, source TEXT, source_inferred INTEGER NOT NULL,
                  favorite INTEGER NOT NULL DEFAULT 0, recent INTEGER NOT NULL DEFAULT 1,
-                 size INTEGER NOT NULL
+                 size INTEGER NOT NULL, note TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS history_recent ON history(recent,copied_at DESC,id DESC);
              CREATE INDEX IF NOT EXISTS history_kind ON history(kind,recent,copied_at DESC,id DESC);
@@ -145,6 +145,10 @@ impl Store {
         );
         let _ = conn.execute(
             "ALTER TABLE token_usage ADD COLUMN duration_ms INTEGER",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE history ADD COLUMN note TEXT NOT NULL DEFAULT ''",
             [],
         );
         conn.execute(
@@ -473,7 +477,7 @@ impl Store {
         let mut excess = size - STORAGE_BUDGET;
         if excess > 0 {
             let mut candidates = transaction.prepare(
-                "SELECT id,size FROM history WHERE id<>?1 AND NOT EXISTS
+                "SELECT id,size FROM history WHERE id<>?1 AND favorite=0 AND trim(note)='' AND NOT EXISTS
                  (SELECT 1 FROM collection_item WHERE history_id=history.id)
                  ORDER BY copied_at,id",
             )?;
@@ -519,7 +523,7 @@ impl Store {
 
     fn prune_recent(conn: &Connection, now: i64) -> Result<()> {
         conn.execute(
-            "UPDATE history SET recent=0 WHERE recent=1 AND copied_at < ?1
+            "UPDATE history SET recent=0 WHERE recent=1 AND favorite=0 AND trim(note)='' AND copied_at < ?1
                AND (SELECT retention_days FROM preferences WHERE singleton=1)>0",
             [now - i64::from(conn.query_row(
                 "SELECT retention_days FROM preferences WHERE singleton=1",
@@ -529,12 +533,12 @@ impl Store {
         )?;
         conn.execute(
             "UPDATE history SET recent=0 WHERE id IN
-             (SELECT id FROM history WHERE recent=1 ORDER BY copied_at DESC,id DESC
+             (SELECT id FROM history WHERE recent=1 AND favorite=0 AND trim(note)='' ORDER BY copied_at DESC,id DESC
               LIMIT -1 OFFSET (SELECT max_entries FROM preferences WHERE singleton=1))",
             [],
         )?;
         conn.execute(
-            "DELETE FROM history WHERE recent=0 AND NOT EXISTS
+            "DELETE FROM history WHERE recent=0 AND favorite=0 AND trim(note)='' AND NOT EXISTS
              (SELECT 1 FROM collection_item WHERE history_id=history.id)",
             [],
         )?;
@@ -707,6 +711,16 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_note(&self, id: i64, note: &str) -> Result<()> {
+        let trimmed = note.trim();
+        let bounded: String = trimmed.chars().take(1_000).collect();
+        self.conn.execute(
+            "UPDATE history SET note=?2, recent=CASE WHEN trim(?2)<>'' THEN 1 ELSE recent END WHERE id=?1",
+            params![id, bounded],
+        )?;
+        Ok(())
+    }
+
     pub fn page(
         &self,
         category: &str,
@@ -715,21 +729,52 @@ impl Store {
     ) -> Result<Vec<Entry>> {
         let (time, id) = before.unwrap_or((i64::MAX, i64::MAX));
         let end = query.floor_char_boundary(query.len().min(SEARCH_BYTES));
-        let query = query[..end].trim().to_lowercase();
+        let raw_query = query[..end].trim().to_lowercase();
+        let terms: Vec<String> = raw_query
+            .split_whitespace()
+            .take(6)
+            .map(|t| {
+                let stripped = t.trim_start_matches('#');
+                if stripped.is_empty() {
+                    t.to_owned()
+                } else {
+                    stripped.to_owned()
+                }
+            })
+            .collect();
+        let t = |idx: usize| terms.get(idx).cloned().unwrap_or_default();
         let group = group_id(category).ok();
         let mut statement = self.conn.prepare_cached(
             "SELECT h.id,h.copied_at,h.kind,h.title,h.preview,h.source,h.source_inferred,
-              h.characters,h.file_count,h.width,h.height,h.favorite,EXISTS(SELECT 1 FROM thumbnail WHERE history_id=h.id)
+              h.characters,h.file_count,h.width,h.height,h.favorite,
+              EXISTS(SELECT 1 FROM thumbnail WHERE history_id=h.id),h.note
              FROM history h
              WHERE (h.copied_at,h.id)<(?1,?2)
                AND ((?4 IS NULL AND h.recent=1 AND (?3='all' OR (?3='star' AND favorite=1) OR h.kind=?3))
                  OR (?4 IS NOT NULL AND EXISTS(SELECT 1 FROM collection_item
                      WHERE collection_id=?4 AND history_id=h.id)))
-               AND (?5='' OR instr(lower(h.searchable),?5)>0 OR instr(lower(COALESCE(h.source,'')),?5)>0 OR instr(lower(h.title),?5)>0)
-             ORDER BY h.copied_at DESC,h.id DESC LIMIT ?6",
+               AND (?5='' OR instr(lower(h.note),?5)>0 OR instr(lower(h.searchable),?5)>0 OR instr(lower(COALESCE(h.source,'')),?5)>0 OR instr(lower(h.title),?5)>0)
+               AND (?6='' OR instr(lower(h.note),?6)>0 OR instr(lower(h.searchable),?6)>0 OR instr(lower(COALESCE(h.source,'')),?6)>0 OR instr(lower(h.title),?6)>0)
+               AND (?7='' OR instr(lower(h.note),?7)>0 OR instr(lower(h.searchable),?7)>0 OR instr(lower(COALESCE(h.source,'')),?7)>0 OR instr(lower(h.title),?7)>0)
+               AND (?8='' OR instr(lower(h.note),?8)>0 OR instr(lower(h.searchable),?8)>0 OR instr(lower(COALESCE(h.source,'')),?8)>0 OR instr(lower(h.title),?8)>0)
+               AND (?9='' OR instr(lower(h.note),?9)>0 OR instr(lower(h.searchable),?9)>0 OR instr(lower(COALESCE(h.source,'')),?9)>0 OR instr(lower(h.title),?9)>0)
+               AND (?10='' OR instr(lower(h.note),?10)>0 OR instr(lower(h.searchable),?10)>0 OR instr(lower(COALESCE(h.source,'')),?10)>0 OR instr(lower(h.title),?10)>0)
+             ORDER BY h.copied_at DESC,h.id DESC LIMIT ?11",
         )?;
         let rows = statement.query_map(
-            params![time, id, category, group, query, PAGE_SIZE as i64],
+            params![
+                time,
+                id,
+                category,
+                group,
+                t(0),
+                t(1),
+                t(2),
+                t(3),
+                t(4),
+                t(5),
+                PAGE_SIZE as i64
+            ],
             |row| {
                 let kind = Kind::from_sql(&row.get::<_, String>(2)?);
                 let metric = match kind {
@@ -746,6 +791,7 @@ impl Store {
                     kind,
                     title: row.get(3)?,
                     preview: row.get(4)?,
+                    note: row.get(13)?,
                     source: row.get(5)?,
                     source_inferred: row.get(6)?,
                     metric,
@@ -1035,8 +1081,52 @@ mod tests {
         assert_eq!(first.len(), PAGE_SIZE);
         let cursor = first.last().unwrap();
         let next = store.page("text", "测试", Some((cursor.copied_at, cursor.id)))?;
-        assert_eq!(next.len(), 3);
+        assert_eq!( next.len(), 3);
         assert!(next.iter().all(|entry| entry.id < cursor.id));
+        Ok(())
+    }
+
+    #[test]
+    fn notes_parse_tags_search_pure_value_and_survive_recopy_and_cap() -> Result<()> {
+        let (tags, summary) =
+            crate::model::parse_note_display("#预发#MySQL #跳板机, root密码\n需先连总部 VPN（C# 服务）");
+        assert_eq!(tags, vec!["预发", "MySQL", "跳板机"]);
+        assert_eq!(summary, "root密码 需先连总部 VPN（C# 服务）");
+
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        store.set_config(Config {
+            max_entries: 1,
+            ..Config::default()
+        })?;
+        let ip_clip = text("10.24.108.42");
+        let ip_id = store.insert(&ip_clip)?;
+        store.set_note(ip_id, "#预发 #MySQL 跳板机只读节点\n端口 3307")?;
+
+        // Multi-term cross-search matches `#tag`, plain note words, and raw IP content simultaneously,
+        // while loaded snapshot remains pure original IP text.
+        assert_eq!(store.page("all", "预发", None)?.len(), 1);
+        assert_eq!(store.page("all", "#mysql 108.42", None)?.len(), 1);
+        assert_eq!(store.page("all", "3307 跳板机", None)?.len(), 1);
+        assert_eq!(store.load(ip_id)?.plain_text(), "10.24.108.42");
+
+        // Re-copying the exact same content promotes it without wiping the note.
+        assert_eq!(store.insert(&ip_clip)?, ip_id);
+        assert_eq!(
+            store.page("all", "跳板机", None)?[0].note,
+            "#预发 #MySQL 跳板机只读节点\n端口 3307"
+        );
+
+        // Inserting multiple newer temporary clips beyond `max_entries = 1` prunes un-noted clips
+        // while automatically exempting the noted clip!
+        let temp1 = store.insert(&text("临时复制 1"))?;
+        let _temp2 = store.insert(&text("临时复制 2"))?;
+        store.maintain()?;
+        assert!(store.page("all", "临时复制 1", None)?.is_empty());
+        let _ = temp1;
+        let survived = store.page("all", "预发", None)?;
+        assert_eq!(survived.len(), 1);
+        assert_eq!(survived[0].id, ip_id);
         Ok(())
     }
 }

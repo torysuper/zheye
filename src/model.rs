@@ -223,11 +223,41 @@ pub struct Entry {
     pub kind: Kind,
     pub title: String,
     pub preview: String,
+    pub note: String,
     pub source: Option<String>,
     pub source_inferred: bool,
     pub metric: String,
     pub favorite: bool,
     pub has_thumbnail: bool,
+}
+
+/// Parses a note string into `#tag` pills and remaining plain-text summary (collapsed to single-line spaces).
+/// Supports `#tag1 #tag2 note`, `#tag1#tag2 note`, and inline `#tag` tokens while leaving mid-word `#` (e.g. `C#`) intact.
+pub fn parse_note_display(note: &str) -> (Vec<String>, String) {
+    let mut tags = Vec::new();
+    let mut text_parts = Vec::new();
+    for raw_token in note.split_whitespace() {
+        if let Some(rest) = raw_token.strip_prefix('#') {
+            let mut any_tag = false;
+            for piece in rest.split('#') {
+                let clean = piece.trim_matches(|c: char| {
+                    matches!(c, ',' | '，' | ';' | '；' | ':' | '：')
+                });
+                if !clean.is_empty() {
+                    if !tags.iter().any(|t: &String| t == clean) {
+                        tags.push(clean.to_owned());
+                    }
+                    any_tag = true;
+                }
+            }
+            if !any_tag {
+                text_parts.push(raw_token);
+            }
+        } else {
+            text_parts.push(raw_token);
+        }
+    }
+    (tags, text_parts.join(" "))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

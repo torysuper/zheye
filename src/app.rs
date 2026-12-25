@@ -39,6 +39,12 @@ struct TabPress {
     moved: bool,
 }
 
+struct TabHold {
+    pressed_at: Instant,
+    shift: bool,
+    chord_used: bool,
+}
+
 pub struct App {
     #[cfg(windows)]
     panel: crate::win::Panel,
@@ -101,6 +107,9 @@ pub struct App {
     adding: Option<String>,
     edit_tab: Option<String>,
     press: Option<TabPress>,
+    tab_hold: Option<TabHold>,
+    editing_note: Option<(i64, String)>,
+    focus_note: bool,
     moving_entry: Option<i64>,
     undo: Option<(String, Instant)>,
     scroll_epoch: u32,
@@ -185,6 +194,9 @@ impl App {
             adding: None,
             edit_tab: None,
             press: None,
+            tab_hold: None,
+            editing_note: None,
+            focus_note: false,
             moving_entry: None,
             undo: None,
             scroll_epoch: 0,
@@ -249,6 +261,13 @@ impl App {
         {
             self.send(Job::Add(name.trim().to_owned()));
         }
+        if !visible
+            && let Some((id, draft)) = self.editing_note.take()
+        {
+            self.send(Job::Note(id, draft));
+        }
+        self.focus_note = false;
+        self.tab_hold = None;
         self.edit_tab = None;
         self.press = None;
         self.moving_entry = None;
@@ -928,7 +947,11 @@ impl App {
                         }
                         let output = edit.show(&mut inner);
                         let field = output.response;
-                        if self.focus_search && !self.settings_open && self.adding.is_none() {
+                        if self.focus_search
+                            && !self.settings_open
+                            && self.adding.is_none()
+                            && self.editing_note.is_none()
+                        {
                             field.request_focus();
                             let end = egui::text::CCursor::new(self.search.chars().count());
                             let mut state = output.state;
@@ -1573,16 +1596,16 @@ impl App {
                 ui,
                 "剪贴板选卡",
                 if cfg!(windows) {
-                    "双击粘贴到原窗口，回车复制或钉到桌面"
+                    "双击粘贴，Tab 切分组（长按+数字直达），Ctrl+E 备注"
                 } else {
-                    "复制回剪贴板或钉到桌面"
+                    "回车复制，Tab 切分组（长按+数字直达），⌘E 备注"
                 },
                 |ui| {
                     ui.label(
                         RichText::new(if cfg!(windows) {
-                            "↵   Ctrl+1–9   Ctrl+T"
+                            "Tab   Ctrl+1–9   Ctrl+E   Ctrl+T"
                         } else {
-                            "↵   ⌘1–9   ⌘T"
+                            "Tab   ⌘1–9   ⌘E   ⌘T"
                         })
                         .monospace(),
                     );
@@ -1792,6 +1815,17 @@ impl App {
             }
         }
 
+        let show_tab_numbers = self
+            .tab_hold
+            .as_ref()
+            .is_some_and(|h| h.pressed_at.elapsed() >= Duration::from_millis(120));
+        if let Some(hold) = &self.tab_hold
+            && !show_tab_numbers
+        {
+            ctx.request_repaint_after(
+                Duration::from_millis(125).saturating_sub(hold.pressed_at.elapsed()),
+            );
+        }
         let mut bounds = Vec::new();
         let mut clicked = None;
         let mut deleted = None;
@@ -1807,7 +1841,7 @@ impl App {
                     vec2(ui.available_width(), 34.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        for category in &self.categories {
+                        for (tab_idx, category) in self.categories.iter().enumerate() {
                             let is_selected = self.category == category.id;
                             let label = RichText::new(&category.label)
                                 .size(14.0)
@@ -1817,10 +1851,27 @@ impl App {
                                 .stroke(Stroke::NONE)
                                 .min_size(vec2(38.0, 29.0))
                                 .sense(Sense::click_and_drag());
-                            let tab = ui.add(appearance).on_hover_text("长按拖动排序");
+                            let tab = ui.add(appearance).on_hover_text("长按拖动排序 · Tab 切换");
                             bounds.push((category.id.clone(), tab.rect, category.builtin));
                             if tab.clicked() {
                                 clicked = Some(category.id.clone());
+                            }
+                            if show_tab_numbers
+                                && tab_idx < 9
+                                && self.edit_tab.as_ref() != Some(&category.id)
+                            {
+                                let badge = Rect::from_center_size(
+                                    pos2(tab.rect.right() - 5.5, tab.rect.top() + 5.5),
+                                    vec2(14.5, 14.5),
+                                );
+                                ui.painter().rect_filled(badge, 4.5, theme::accent());
+                                ui.painter().text(
+                                    badge.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("{}", tab_idx + 1),
+                                    FontId::monospace(9.5),
+                                    Color32::WHITE,
+                                );
                             }
                             if self.edit_tab.as_ref() == Some(&category.id) && !category.builtin {
                                 let corner = Rect::from_min_size(
@@ -1963,6 +2014,8 @@ impl App {
             return;
         }
         self.category = id;
+        self.selection = None;
+        self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
         self.refresh(true);
     }
 
@@ -2013,7 +2066,11 @@ impl App {
         let mut favorite = None;
         let mut pin = None;
         let mut assistant = None;
+        let mut start_edit_note: Option<(i64, String)> = None;
+        let mut save_note: Option<(i64, String)> = None;
+        let mut cancel_edit_note = false;
         let mut show_next = false;
+        let ime_composing = self.ime_composing;
         ScrollArea::horizontal()
             .id_salt(("history-cards", self.scroll_epoch))
             .max_height(CARD_HEIGHT + 10.0)
@@ -2061,6 +2118,11 @@ impl App {
                             .as_ref()
                             .and_then(|s| self.sources.get(s))
                             .and_then(Option::as_ref);
+                        let editing_draft = self
+                            .editing_note
+                            .as_mut()
+                            .and_then(|(id, draft)| (*id == entry.id).then_some(draft));
+                        let is_editing_this = editing_draft.is_some();
                         let response = card(
                             ui,
                             &entry,
@@ -2069,20 +2131,41 @@ impl App {
                             source,
                             index,
                             &self.config.ai,
+                            editing_draft,
+                            &mut self.focus_note,
+                            ime_composing,
                         );
                         if let Some(action) = response.action {
                             assistant = Some((entry.id, action));
                         }
-                        if response.body.clicked() {
+                        if response.start_note_edit {
                             self.selection = Some(entry.id);
+                            start_edit_note = Some((entry.id, entry.note.clone()));
                         }
-                        if response.body.double_clicked() {
-                            copy = Some(entry.id);
-                            #[cfg(target_os = "macos")]
-                            self.native.paste_to_previous();
+                        if response.clear_note {
+                            save_note = Some((entry.id, String::new()));
                         }
-                        if response.body.drag_started() {
-                            self.moving_entry = Some(entry.id);
+                        if response.commit_note
+                            && let Some((id, draft)) = &self.editing_note
+                            && *id == entry.id
+                        {
+                            save_note = Some((*id, draft.clone()));
+                            cancel_edit_note = true;
+                        } else if response.cancel_note && is_editing_this {
+                            cancel_edit_note = true;
+                        }
+                        if !is_editing_this {
+                            if response.body.clicked() {
+                                self.selection = Some(entry.id);
+                            }
+                            if response.body.double_clicked() {
+                                copy = Some(entry.id);
+                                #[cfg(target_os = "macos")]
+                                self.native.paste_to_previous();
+                            }
+                            if response.body.drag_started() {
+                                self.moving_entry = Some(entry.id);
+                            }
                         }
                         if response.favorite.clicked() {
                             favorite = Some((entry.id, !entry.favorite));
@@ -2094,6 +2177,26 @@ impl App {
                 });
                 show_next = last >= count.saturating_sub(4);
             });
+        if cancel_edit_note {
+            self.editing_note = None;
+            self.focus_note = false;
+            self.focus_search = true;
+        }
+        if let Some((id, note)) = save_note {
+            if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+                entry.note = note.trim().to_owned();
+            }
+            self.send(Job::Note(id, note));
+        }
+        if let Some((id, current)) = start_edit_note {
+            if let Some((prev_id, prev_draft)) = self.editing_note.take()
+                && prev_id != id
+            {
+                self.send(Job::Note(prev_id, prev_draft));
+            }
+            self.editing_note = Some((id, current));
+            self.focus_note = true;
+        }
         if show_next {
             self.next_page();
         }
@@ -2130,9 +2233,9 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(if cfg!(windows) {
-                            "← →  选择       ↵  复制       双击  粘贴"
+                            "Tab 切分组    ← → 选择    Ctrl+E 备注    ↵ 复制    双击 粘贴"
                         } else {
-                            "← →  选择       ↵  复制"
+                            "Tab 切分组    ← → 选择    ⌘E 备注    ↵ 复制    双击 粘贴"
                         })
                             .size(11.0)
                             .color(theme::muted()),
@@ -2171,16 +2274,8 @@ impl eframe::App for App {
             return;
         }
         let editing_group = self.adding.is_some();
-        self.viewer(ui);
-        self.native.render(&ctx);
-        #[cfg(windows)]
-        {
-            self.child_viewport_alive = self.native.has_overlays();
-        }
-        if editing_group {
-            return;
-        }
-        // Track Chinese/Japanese/Korean IME composition state so we never steal Enter/Arrows mid-pinyin.
+        let editing_note = self.editing_note.is_some();
+        // Track Chinese/Japanese/Korean IME composition state early so Tab/Enter/Esc never interrupt composition.
         ctx.input(|input| {
             for event in &input.events {
                 if let egui::Event::Ime(ime) = event {
@@ -2196,6 +2291,131 @@ impl eframe::App for App {
                 }
             }
         });
+        // Intercept Tab / Shift+Tab cycling and Tab + 1..9 direct group jump BEFORE viewer()
+        // so egui never moves widget focus on Tab and never types chord digits into the search field.
+        if !self.settings_open && !editing_group && !editing_note && !self.ime_composing {
+            let mut cycle_dir: Option<bool> = None;
+            let mut jump_group: Option<usize> = None;
+            ctx.input_mut(|input| {
+                let digit_keys = [
+                    Key::Num1,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::Num4,
+                    Key::Num5,
+                    Key::Num6,
+                    Key::Num7,
+                    Key::Num8,
+                    Key::Num9,
+                ];
+                let mut tab_pressed_in_batch = false;
+                let mut retained = Vec::with_capacity(input.events.len());
+                for ev in input.events.drain(..) {
+                    match &ev {
+                        egui::Event::Key {
+                            key: Key::Tab,
+                            pressed: true,
+                            repeat,
+                            modifiers,
+                            ..
+                        } if !modifiers.command && !modifiers.ctrl && !modifiers.alt => {
+                            tab_pressed_in_batch = true;
+                            if !*repeat && self.tab_hold.is_none() {
+                                self.tab_hold = Some(TabHold {
+                                    pressed_at: Instant::now(),
+                                    shift: modifiers.shift,
+                                    chord_used: false,
+                                });
+                            }
+                            continue;
+                        }
+                        egui::Event::Key {
+                            key: Key::Tab,
+                            pressed: false,
+                            ..
+                        } => {
+                            if let Some(hold) = self.tab_hold.take()
+                                && !hold.chord_used
+                                && jump_group.is_none()
+                            {
+                                cycle_dir = Some(hold.shift);
+                            }
+                            continue;
+                        }
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            ..
+                        } if self.tab_hold.is_some() => {
+                            if let Some(idx) = digit_keys.iter().position(|k| k == key) {
+                                if let Some(hold) = &mut self.tab_hold {
+                                    hold.chord_used = true;
+                                }
+                                jump_group = Some(idx);
+                                continue;
+                            }
+                        }
+                        egui::Event::Key {
+                            key,
+                            pressed: false,
+                            ..
+                        } if self.tab_hold.is_some() && digit_keys.contains(key) => {
+                            continue;
+                        }
+                        egui::Event::Text(text)
+                            if self.tab_hold.is_some()
+                                && text.chars().all(|c| c.is_ascii_digit() || c == '\t') =>
+                        {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    retained.push(ev);
+                }
+                input.events = retained;
+                if self.tab_hold.is_some() && !tab_pressed_in_batch && !input.key_down(Key::Tab) {
+                    if let Some(hold) = self.tab_hold.take()
+                        && !hold.chord_used
+                        && jump_group.is_none()
+                    {
+                        cycle_dir = Some(hold.shift);
+                    }
+                }
+            });
+            if let Some(idx) = jump_group {
+                if let Some(cat) = self.categories.get(idx) {
+                    let target = cat.id.clone();
+                    self.select_category(target);
+                }
+            } else if let Some(reverse) = cycle_dir
+                && !self.categories.is_empty()
+            {
+                let len = self.categories.len();
+                let cur = self
+                    .categories
+                    .iter()
+                    .position(|c| c.id == self.category)
+                    .unwrap_or(0);
+                let next = if reverse {
+                    (cur + len - 1) % len
+                } else {
+                    (cur + 1) % len
+                };
+                let target = self.categories[next].id.clone();
+                self.select_category(target);
+            }
+        } else if self.tab_hold.is_some() {
+            self.tab_hold = None;
+        }
+        self.viewer(ui);
+        self.native.render(&ctx);
+        #[cfg(windows)]
+        {
+            self.child_viewport_alive = self.native.has_overlays();
+        }
+        if editing_group || self.editing_note.is_some() {
+            return;
+        }
         let escape = ctx.input(|input| input.key_pressed(Key::Escape));
         if escape {
             if self.ime_composing {
@@ -2217,6 +2437,20 @@ impl eframe::App for App {
             }
         }
         if !self.settings_open && !self.ime_composing {
+            if ctx.input(|input| {
+                (input.modifiers.command && input.key_pressed(Key::E))
+                    || input.key_pressed(Key::F2)
+            }) && let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| Some(entry.id) == self.selection)
+            {
+                self.editing_note = Some((entry.id, entry.note.clone()));
+                self.focus_note = true;
+                self.reveal_selected = true;
+                ctx.request_repaint();
+                return;
+            }
             if ctx.input(|input| input.modifiers.command && input.key_pressed(Key::T))
                 && let Some(entry) = self
                     .entries
@@ -2433,8 +2667,88 @@ struct CardResponse {
     favorite: egui::Response,
     pin: egui::Response,
     action: Option<AiAction>,
+    start_note_edit: bool,
+    clear_note: bool,
+    commit_note: bool,
+    cancel_note: bool,
 }
 
+fn tag_pill_colors(tag: &str, dark: bool) -> (Color32, Color32) {
+    let mut hash: u32 = 2166136261;
+    for b in tag.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(16777619);
+    }
+    match hash % 5 {
+        0 => {
+            if dark {
+                (
+                    Color32::from_rgba_unmultiplied(56, 139, 253, 46),
+                    Color32::from_rgb(121, 184, 255),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(0, 113, 227, 28),
+                    Color32::from_rgb(0, 98, 204),
+                )
+            }
+        }
+        1 => {
+            if dark {
+                (
+                    Color32::from_rgba_unmultiplied(46, 160, 67, 46),
+                    Color32::from_rgb(110, 218, 132),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(26, 148, 66, 28),
+                    Color32::from_rgb(20, 122, 54),
+                )
+            }
+        }
+        2 => {
+            if dark {
+                (
+                    Color32::from_rgba_unmultiplied(210, 153, 34, 48),
+                    Color32::from_rgb(242, 194, 92),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(217, 119, 6, 28),
+                    Color32::from_rgb(176, 88, 0),
+                )
+            }
+        }
+        3 => {
+            if dark {
+                (
+                    Color32::from_rgba_unmultiplied(163, 113, 247, 46),
+                    Color32::from_rgb(204, 171, 255),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(124, 58, 237, 26),
+                    Color32::from_rgb(104, 42, 209),
+                )
+            }
+        }
+        _ => {
+            if dark {
+                (
+                    Color32::from_rgba_unmultiplied(248, 81, 73, 44),
+                    Color32::from_rgb(255, 153, 148),
+                )
+            } else {
+                (
+                    Color32::from_rgba_unmultiplied(225, 29, 72, 25),
+                    Color32::from_rgb(185, 24, 62),
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn card(
     ui: &mut Ui,
     entry: &Entry,
@@ -2443,8 +2757,15 @@ fn card(
     source_icon: Option<&TextureHandle>,
     index: usize,
     ai: &AiConfig,
+    editing_draft: Option<&mut String>,
+    focus_note: &mut bool,
+    ime_composing: bool,
 ) -> CardResponse {
     let mut action = None;
+    let mut start_note_edit = false;
+    let mut clear_note = false;
+    let mut commit_note = false;
+    let mut cancel_note = false;
     let (rect, response) =
         ui.allocate_exact_size(vec2(CARD_WIDTH, CARD_HEIGHT), Sense::click_and_drag());
     let paint = ui.painter_at(rect);
@@ -2499,6 +2820,47 @@ fn card(
             source
         ));
     }
+    let note_btn_x = if entry.kind != Kind::Files {
+        right - 101.0
+    } else {
+        right - 72.5
+    };
+    let note_btn_rect = Rect::from_center_size(pos2(note_btn_x, rect.top() + 20.0), vec2(25.0, 27.0));
+    let note_btn = ui.interact(
+        note_btn_rect,
+        ui.scope_id().with(("edit-note", entry.id)),
+        Sense::click(),
+    );
+    let has_note = !entry.note.trim().is_empty();
+    let card_hovered = ui.rect_contains_pointer(rect);
+    if card_hovered || selected || has_note || editing_draft.is_some() {
+        if note_btn.hovered() || editing_draft.is_some() {
+            paint.rect_filled(note_btn_rect, 6.0, theme::hover());
+        }
+        icons::draw_scaled(
+            &paint,
+            "pen",
+            note_btn_rect.center(),
+            if has_note || editing_draft.is_some() {
+                theme::accent()
+            } else {
+                theme::muted()
+            },
+            0.88,
+        );
+    }
+    if note_btn
+        .on_hover_text(if cfg!(windows) {
+            if has_note { "编辑备注 · Ctrl+E" } else { "添加备注 · Ctrl+E" }
+        } else if has_note {
+            "编辑备注 · ⌘E"
+        } else {
+            "添加备注 · ⌘E"
+        })
+        .clicked()
+    {
+        start_note_edit = true;
+    }
     if entry.kind != Kind::Files {
         let at = pos2(right - 74.0, rect.top() + 20.0);
         let r = Rect::from_center_size(at, vec2(26.0, 27.0));
@@ -2538,32 +2900,305 @@ fn card(
         if entry.favorite { theme::accent() } else { theme::muted() },
     );
 
-    let content = Rect::from_min_max(rect.min + vec2(12.0, 41.0), rect.max - vec2(12.0, 37.0));
-    if let Some(texture) = thumbnail {
-        paint.rect_filled(content, 5.0, theme::paper());
-        let image_size = texture.resolution_vec2();
-        let scale = (content.width() / image_size.x).min(content.height() / image_size.y);
-        let image_rect = Rect::from_center_size(content.center(), image_size * scale);
-        paint.image(
-            texture.id(),
-            image_rect,
-            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            Color32::WHITE,
+    if let Some(draft) = editing_draft {
+        if !ime_composing {
+            ui.input_mut(|input| {
+                let mut save_hit = false;
+                let mut cancel_hit = false;
+                let mut kept = Vec::with_capacity(input.events.len());
+                for ev in input.events.drain(..) {
+                    match &ev {
+                        egui::Event::Key {
+                            key: Key::Enter,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !modifiers.shift => {
+                            save_hit = true;
+                            continue;
+                        }
+                        egui::Event::Key {
+                            key: Key::Escape,
+                            pressed: true,
+                            ..
+                        } => {
+                            cancel_hit = true;
+                            continue;
+                        }
+                        egui::Event::Text(t) if save_hit && (t == "\n" || t == "\r") => {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    kept.push(ev);
+                }
+                input.events = kept;
+                if save_hit {
+                    commit_note = true;
+                }
+                if cancel_hit {
+                    cancel_note = true;
+                }
+            });
+        }
+        let editor_box = Rect::from_min_max(rect.min + vec2(10.0, 38.0), rect.max - vec2(10.0, 33.0));
+        paint.rect(
+            editor_box,
+            7.0,
+            theme::field(),
+            Stroke::new(1.2, theme::accent()),
+            StrokeKind::Inside,
         );
+        let text_area = Rect::from_min_max(
+            editor_box.min + vec2(7.0, 5.0),
+            pos2(editor_box.right() - 7.0, editor_box.bottom() - 20.0),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(text_area)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        let edit_id = Id::unique(("card-note-editor", entry.id));
+        let out = ScrollArea::vertical()
+            .id_salt(("card-note-scroll", entry.id))
+            .max_height(text_area.height())
+            .show(&mut child, |ui| {
+                TextEdit::multiline(draft)
+                    .id(edit_id)
+                    .font(FontId::proportional(12.5))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .frame(Frame::NONE)
+                    .hint_text(
+                        RichText::new("输入备注，#标签 自动变胶囊…")
+                            .size(12.0)
+                            .color(theme::muted()),
+                    )
+                    .show(ui)
+            })
+            .inner;
+        if *focus_note {
+            out.response.request_focus();
+            let end = egui::text::CCursor::new(draft.chars().count());
+            let mut state = out.state;
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ui.ctx(), out.response.id);
+            *focus_note = false;
+        } else if !cancel_note && out.response.lost_focus() {
+            commit_note = true;
+        }
+        let hint_y = editor_box.bottom() - 10.0;
+        paint.text(
+            pos2(editor_box.left() + 8.0, hint_y),
+            Align2::LEFT_CENTER,
+            "↵ 保存 · ⇧↵ 换行 · Esc 取消",
+            FontId::proportional(10.0),
+            theme::muted(),
+        );
+        let save_rect = Rect::from_min_max(
+            pos2(editor_box.right() - 38.0, editor_box.bottom() - 19.0),
+            pos2(editor_box.right() - 6.0, editor_box.bottom() - 3.0),
+        );
+        let save_btn = ui.interact(
+            save_rect,
+            ui.scope_id().with(("save-note-btn", entry.id)),
+            Sense::click(),
+        );
+        if save_btn.hovered() {
+            paint.rect_filled(save_rect, 4.0, theme::selected());
+        }
+        paint.text(
+            save_rect.center(),
+            Align2::CENTER_CENTER,
+            "保存",
+            FontId::proportional(10.5),
+            theme::accent(),
+        );
+        if save_btn.clicked() {
+            commit_note = true;
+        }
     } else {
-        let clipped = paint.with_clip_rect(content);
-        let text = if entry.preview.is_empty() {
-            &entry.title
+        let dark = theme::palette().paper.r() < 128;
+        let content_top = if has_note {
+            let note_rect = Rect::from_min_max(
+                pos2(rect.left() + 12.0, rect.top() + 38.0),
+                pos2(right - 12.0, rect.top() + 59.0),
+            );
+            let note_hit = ui.interact(
+                note_rect,
+                ui.scope_id().with(("note-strip", entry.id)),
+                Sense::click(),
+            );
+            let (tags, summary) = crate::model::parse_note_display(&entry.note);
+            if note_hit.hovered() {
+                paint.rect_filled(note_rect.expand(1.5), 5.0, theme::hover());
+            } else if tags.is_empty() {
+                paint.rect_filled(note_rect, 5.0, theme::field());
+            }
+            let note_paint = paint.with_clip_rect(note_rect);
+            let mut cursor_x = note_rect.left();
+            if tags.is_empty() {
+                let bar = Rect::from_min_size(
+                    pos2(note_rect.left() + 4.0, note_rect.top() + 4.5),
+                    vec2(2.5, note_rect.height() - 9.0),
+                );
+                note_paint.rect_filled(bar, 1.5, theme::accent());
+                cursor_x += 11.5;
+            } else {
+                for tag in &tags {
+                    if cursor_x >= note_rect.right() - 18.0 {
+                        break;
+                    }
+                    let (bg, fg) = tag_pill_colors(tag, dark);
+                    let galley = note_paint.layout_no_wrap(
+                        tag.clone(),
+                        FontId::proportional(11.0),
+                        fg,
+                    );
+                    let pill_w = (galley.size().x + 11.0).min(note_rect.right() - cursor_x);
+                    let pill_rect = Rect::from_min_size(
+                        pos2(cursor_x, note_rect.center().y - 9.0),
+                        vec2(pill_w, 18.0),
+                    );
+                    note_paint.rect_filled(pill_rect, 4.5, bg);
+                    note_paint
+                        .with_clip_rect(pill_rect.shrink2(vec2(3.0, 0.0)))
+                        .galley(
+                            pos2(
+                                pill_rect.left() + 5.5,
+                                pill_rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            fg,
+                        );
+                    cursor_x = pill_rect.right() + 4.5;
+                }
+            }
+            if !summary.is_empty() && cursor_x < note_rect.right() - 12.0 {
+                let avail = (note_rect.right() - 4.0 - cursor_x).max(8.0);
+                let mut shown = String::new();
+                let font = FontId::proportional(11.5);
+                let mut truncated = false;
+                for ch in summary.chars() {
+                    let mut next = shown.clone();
+                    next.push(ch);
+                    let g = note_paint.layout_no_wrap(next, font.clone(), theme::ink());
+                    if g.size().x > avail - 8.0 {
+                        truncated = true;
+                        break;
+                    }
+                    shown.push(ch);
+                }
+                if truncated {
+                    shown.push('…');
+                }
+                let galley = note_paint.layout_no_wrap(
+                    shown,
+                    font,
+                    if tags.is_empty() {
+                        theme::ink()
+                    } else {
+                        theme::muted()
+                    },
+                );
+                note_paint.galley(
+                    pos2(cursor_x, note_rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    theme::ink(),
+                );
+            }
+            if note_hit.clicked() {
+                start_note_edit = true;
+            }
+            note_hit.on_hover_ui(|ui| {
+                ui.set_max_width(280.0);
+                if !tags.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                        for tag in &tags {
+                            let (bg, fg) = tag_pill_colors(tag, dark);
+                            Frame::new()
+                                .fill(bg)
+                                .corner_radius(4)
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(format!("#{tag}")).size(11.5).color(fg));
+                                });
+                        }
+                    });
+                }
+                let body_lines: String = entry
+                    .note
+                    .lines()
+                    .map(str::trim_end)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !summary.is_empty() || tags.is_empty() {
+                    if !tags.is_empty() {
+                        ui.add_space(3.0);
+                    }
+                    ui.label(
+                        RichText::new(if tags.is_empty() { &body_lines } else { &summary })
+                            .size(12.5)
+                            .color(theme::ink()),
+                    );
+                    if !tags.is_empty() && entry.note.contains('\n') {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(&body_lines)
+                                .size(11.5)
+                                .color(theme::muted()),
+                        );
+                    }
+                }
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(if cfg!(windows) {
+                        "点击或按 Ctrl+E 编辑备注"
+                    } else {
+                        "点击或按 ⌘E 编辑备注"
+                    })
+                    .size(10.5)
+                    .color(theme::muted()),
+                );
+            });
+            63.0
         } else {
-            &entry.preview
+            41.0
         };
-        let galley = clipped.layout(
-            text.to_owned(),
-            FontId::proportional(15.0),
-            theme::ink(),
-            content.width(),
+
+        let content = Rect::from_min_max(
+            pos2(rect.left() + 12.0, rect.top() + content_top),
+            rect.max - vec2(12.0, 37.0),
         );
-        clipped.galley(content.min, galley, theme::ink());
+        if let Some(texture) = thumbnail {
+            paint.rect_filled(content, 5.0, theme::paper());
+            let image_size = texture.resolution_vec2();
+            let scale = (content.width() / image_size.x).min(content.height() / image_size.y);
+            let image_rect = Rect::from_center_size(content.center(), image_size * scale);
+            paint.image(
+                texture.id(),
+                image_rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            let clipped = paint.with_clip_rect(content);
+            let text = if entry.preview.is_empty() {
+                &entry.title
+            } else {
+                &entry.preview
+            };
+            let galley = clipped.layout(
+                text.to_owned(),
+                FontId::proportional(15.0),
+                theme::ink(),
+                content.width(),
+            );
+            clipped.galley(content.min, galley, theme::ink());
+        }
     }
     let footer = rect.bottom() - 17.0;
     paint.hline(
@@ -2612,6 +3247,23 @@ fn card(
             Kind::Text => if cfg!(windows) { "钉为便签 · Ctrl+T" } else { "钉为便签 · ⌘T" },
         })
     };
+    response.context_menu(|ui| {
+        let edit_label = if cfg!(windows) {
+            if has_note { "编辑备注\tCtrl+E" } else { "添加备注\tCtrl+E" }
+        } else if has_note {
+            "编辑备注\t⌘E"
+        } else {
+            "添加备注\t⌘E"
+        };
+        if ui.button(edit_label).clicked() {
+            start_note_edit = true;
+            ui.close();
+        }
+        if has_note && ui.button("清除备注").clicked() {
+            clear_note = true;
+            ui.close();
+        }
+    });
     CardResponse {
         body: response,
         favorite: favorite.on_hover_text(if entry.favorite {
@@ -2621,6 +3273,10 @@ fn card(
         }),
         pin,
         action,
+        start_note_edit,
+        clear_note,
+        commit_note,
+        cancel_note,
     }
 }
 fn number_setting(
@@ -4116,5 +4772,95 @@ mod tests {
         );
         assert_eq!(step(vec![Event::Text("2".into())]), 100);
         assert_eq!(step(vec![key(Key::Enter, Modifiers::NONE)]), 42);
+    }
+
+    #[test]
+    fn card_renders_tag_pills_and_commits_multiline_note_on_enter() {
+        use egui::{Event, Modifiers, RawInput};
+        let ctx = Context::default();
+        let entry = Entry {
+            id: 7,
+            copied_at: 1_700_000_000_000,
+            kind: Kind::Text,
+            title: "10.24.108.42".into(),
+            preview: "10.24.108.42".into(),
+            note: "#预发 #MySQL 跳板机".into(),
+            source: None,
+            source_inferred: false,
+            metric: "12 字符".into(),
+            favorite: false,
+            has_thumbnail: false,
+        };
+        let ai = AiConfig::default();
+
+        // 1. Read-only card renders both `#tag` pills and original content cleanly.
+        let mut focus = false;
+        let mut frame = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 260.))),
+                ..Default::default()
+            },
+            |ui| {
+                card(ui, &entry, true, None, None, 0, &ai, None, &mut focus, false);
+            },
+        );
+        frame.textures_delta.clear();
+        let texts: Vec<String> = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "预发"));
+        assert!(texts.iter().any(|t| t == "MySQL"));
+        assert!(texts.iter().any(|t| t == "10.24.108.42"));
+
+        // 2. Inline note editor commits on plain Enter (without inserting trailing newline).
+        let mut draft = "#预发 测试号".to_owned();
+        let mut focus_edit = true;
+        let mut run_editor = |events: Vec<Event>| -> (bool, bool) {
+            let mut committed = false;
+            let mut cancelled = false;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 260.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let resp = card(
+                        ui,
+                        &entry,
+                        true,
+                        None,
+                        None,
+                        0,
+                        &ai,
+                        Some(&mut draft),
+                        &mut focus_edit,
+                        false,
+                    );
+                    committed = resp.commit_note;
+                    cancelled = resp.cancel_note;
+                },
+            );
+            out.textures_delta.clear();
+            (committed, cancelled)
+        };
+        assert_eq!(run_editor(vec![]), (false, false));
+        let (committed, cancelled) = run_editor(vec![
+            Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text("\n".into()),
+        ]);
+        assert!(committed && !cancelled);
+        assert_eq!(draft, "#预发 测试号");
     }
 }

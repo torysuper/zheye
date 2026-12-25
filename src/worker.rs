@@ -38,6 +38,7 @@ pub enum Job {
     Reorder(Vec<String>),
     Assign(String, i64),
     Favorite(i64, bool),
+    Note(i64, String),
 }
 
 pub enum Event {
@@ -364,6 +365,10 @@ fn handle(store: &mut Store, job: Job) -> Result<Event> {
         }
         Job::Favorite(id, enabled) => {
             store.favorite(id, enabled)?;
+            Event::Changed
+        }
+        Job::Note(id, note) => {
+            store.set_note(id, &note)?;
             Event::Changed
         }
     })
