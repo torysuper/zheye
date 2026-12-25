@@ -1021,6 +1021,7 @@ impl App {
 
     fn open_settings(&mut self, ctx: &Context) {
         self.usage_query = None;
+        self.login_status = self.native.launch_at_login_status();
         if !self.settings_open {
             self.settings_epoch = self.settings_epoch.wrapping_add(1);
             self.settings_open = true;
@@ -1239,7 +1240,16 @@ impl App {
                     toggle(ui, &mut login_enabled, "登录时启动");
                 });
                 if login_enabled != before {
-                    if !self.native.set_launch_at_login(login_enabled) && cfg!(windows) {
+                    if self.native.set_launch_at_login(login_enabled) {
+                        #[cfg(windows)]
+                        {
+                            self.clipboard_notice = Some(if login_enabled {
+                                "已开启登录时启动（已指向当前程序路径）".into()
+                            } else {
+                                "已关闭登录时启动".into()
+                            });
+                        }
+                    } else if cfg!(windows) {
                         self.clipboard_notice = Some("无法更新 Windows 登录项".into());
                     }
                     self.login_status = self.native.launch_at_login_status();

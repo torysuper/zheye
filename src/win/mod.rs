@@ -126,21 +126,22 @@ pub fn system_is_dark() -> bool {
 }
 
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const STARTUP_APPROVED_RUN: *const u16 =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const VALUE: *const u16 = w!("Zheye");
 
-fn login_command() -> Option<Vec<u16>> {
+fn login_command_str() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let command: Vec<_> = format!("\"{}\" --background\0", exe.to_str()?)
-        .encode_utf16()
-        .collect();
-    (command.len() <= 260).then_some(command)
+    let path = exe.to_str()?;
+    let cmd = format!("\"{path}\" --background");
+    (cmd.encode_utf16().count() < 1024).then_some(cmd)
 }
 
 pub fn login_status() -> u32 {
-    let Some(command) = login_command() else {
+    let Some(expected) = login_command_str() else {
         return 3;
     };
-    let mut buf = [0u16; 260];
+    let mut buf = [0u16; 1024];
     let mut size = size_of_val(&buf) as u32;
     let status = unsafe {
         RegGetValueW(
@@ -154,31 +155,44 @@ pub fn login_status() -> u32 {
         )
     };
     match status {
-        0 if buf.get(..size as usize / 2) == Some(command.as_slice()) => 1,
-        2 => 0,
+        0 => {
+            let existing = from_wide_nul(&buf[..(size as usize / 2).min(buf.len())]);
+            if existing.trim().eq_ignore_ascii_case(&expected) {
+                1
+            } else {
+                // Another/older Zheye path is currently registered; allow toggling ON to update it.
+                0
+            }
+        }
+        // ERROR_FILE_NOT_FOUND (2) or ERROR_MORE_DATA (234): allow enabling/overwriting.
+        2 | 234 => 0,
         _ => 3,
     }
 }
 
 pub fn set_login(enabled: bool) -> bool {
-    let Some(command) = login_command() else {
+    let Some(expected) = login_command_str() else {
         return false;
     };
-    if login_status() == 3 {
-        return false;
-    }
     unsafe {
         if enabled {
-            RegSetKeyValueW(
+            let cmd_w = wide(&expected);
+            let ok = RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 RUN,
                 VALUE,
                 REG_SZ,
-                command.as_ptr().cast(),
-                (command.len() * 2) as u32,
-            ) == 0
+                cmd_w.as_ptr().cast(),
+                (cmd_w.len() * 2) as u32,
+            ) == 0;
+            if ok {
+                // Clear any previous Task Manager "Disabled" override so Windows launches it.
+                let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, STARTUP_APPROVED_RUN, VALUE);
+            }
+            ok
         } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, VALUE) == 0
+            let rc = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, VALUE);
+            rc == 0 || rc == 2
         }
     }
 }
