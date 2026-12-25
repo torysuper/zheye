@@ -723,8 +723,11 @@ mod tests {
         let cjk = unsafe { zheye_win_ocr_has_cjk() } != 0;
         let text = res.all_text();
         eprintln!("WinRT OCR took {elapsed_ms}ms (cjk={cjk}): {text:?}");
+        // 中文识别包会把 "Hello" 里的小写 l 认成大写 I，比较时统一大小写并把 I/l 视为同一字符。
+        let canonical = |value: &str| value.to_lowercase().replace('i', "l");
+        let canonical_text = canonical(&text);
         assert!(
-            text.contains("Hello") && text.contains("2026"),
+            canonical_text.contains(&canonical("hello")) && text.contains("2026"),
             "unexpected OCR text: {text:?}"
         );
         // English-only CI runners (windows-latest) have no Chinese OCR language pack,

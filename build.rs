@@ -120,10 +120,16 @@ fn embed_windows_resources() {
     let rc_path = out_dir.join("zheye.rc");
     let res_path = out_dir.join("zheye.res");
     if std::fs::write(&rc_path, rc_content).is_err() {
+        println!("cargo:warning=无法写入 zheye.rc，跳过图标与版本资源");
         return;
     }
 
-    let rc_bin = find_rc_exe().unwrap_or_else(|| PathBuf::from("rc.exe"));
+    let Some(rc_bin) = find_rc_exe() else {
+        println!(
+            "cargo:warning=找不到 rc.exe，本次构建不含应用图标与版本信息（安装 Visual Studio 生成工具的 Windows SDK 后重试）"
+        );
+        return;
+    };
     let ok = Command::new(rc_bin)
         .args(["/nologo", "/fo"])
         .arg(&res_path)
@@ -132,11 +138,20 @@ fn embed_windows_resources() {
         .is_ok_and(|s| s.success());
     if ok && res_path.is_file() {
         println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    } else {
+        println!("cargo:warning=rc.exe 未能生成资源文件，图标与版本信息缺失");
     }
 }
 
 fn find_rc_exe() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
+    // 允许显式指定，CI 或自定义工具链可用 RC_EXE 覆盖。
+    if let Some(explicit) = std::env::var_os("RC_EXE") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let cand = dir.join("rc.exe");
@@ -157,6 +172,98 @@ fn find_rc_exe() -> Option<std::path::PathBuf> {
         let cand = base.join("x64").join("rc.exe");
         if cand.is_file() {
             return Some(cand);
+        }
+    }
+    // Windows SDK 的 rc.exe 按版本分层存放，这里挑选版本号最高的可用副本。
+    latest_windows_kit_rc().or_else(visual_studio_rc)
+}
+
+/// 在 `%ProgramFiles(x86)%\Windows Kits\10\bin\<version>\x64\` 下寻找版本号最高的 rc.exe。
+fn latest_windows_kit_rc() -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    let mut best: Option<(Vec<u64>, PathBuf)> = None;
+    for key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        let Ok(base) = std::env::var(key) else {
+            continue;
+        };
+        let root = Path::new(&base).join("Windows Kits").join("10").join("bin");
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let cand = dir.join("x64").join("rc.exe");
+            if !cand.is_file() {
+                continue;
+            }
+            let name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let version: Vec<u64> = name
+                .split('.')
+                .map(|part| part.parse::<u64>().unwrap_or(0))
+                .collect();
+            if best.as_ref().is_none_or(|(current, _)| version > *current) {
+                best = Some((version, cand));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// 通过 vswhere 或目录枚举寻找 Visual Studio 的 MSVC 工具链中的 rc.exe。
+fn visual_studio_rc() -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    for key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        let Ok(base) = std::env::var(key) else {
+            continue;
+        };
+        let installer = Path::new(&base)
+            .join("Microsoft Visual Studio")
+            .join("Installer")
+            .join("vswhere.exe");
+        if installer.is_file()
+            && let Ok(output) = Command::new(&installer)
+                .args([
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-find",
+                    "VC\\Tools\\MSVC\\**\\bin\\Hostx64\\x64\\rc.exe",
+                ])
+                .output()
+        {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                let cand = PathBuf::from(line.trim());
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        let root = Path::new(&base).join("Microsoft Visual Studio").join("2022");
+        let Ok(editions) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for edition in editions.flatten() {
+            let msvc = edition.path().join("VC").join("Tools").join("MSVC");
+            let Ok(versions) = std::fs::read_dir(&msvc) else {
+                continue;
+            };
+            for version in versions.flatten() {
+                let cand = version
+                    .path()
+                    .join("bin")
+                    .join("Hostx64")
+                    .join("x64")
+                    .join("rc.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
         }
     }
     None
