@@ -20,6 +20,19 @@ const STORAGE_BUDGET: i64 = 256 * 1024 * 1024;
 const UNDO_MS: i64 = 8_000;
 const SEARCH_BYTES: usize = 512;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateTextOutcome {
+    Updated {
+        merged_unprotected: bool,
+        merged_protected: bool,
+    },
+    Conflict {
+        favorite: bool,
+        has_note: bool,
+        in_group: bool,
+    },
+}
+
 pub struct Store {
     conn: Connection,
     assets: PathBuf,
@@ -695,6 +708,97 @@ impl Store {
         Ok(())
     }
 
+    pub fn unassign(&self, category: &str, id: i64) -> Result<()> {
+        let group = group_id(category)?;
+        self.conn.execute(
+            "DELETE FROM collection_item WHERE collection_id=?1 AND history_id=?2",
+            params![group, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_text(
+        &mut self,
+        id: i64,
+        text: &str,
+        replace_conflict: bool,
+    ) -> Result<UpdateTextOutcome> {
+        if text.is_empty() {
+            bail!("内容不能为空");
+        }
+        let snapshot = Snapshot::local(crate::model::TEXT, text.as_bytes().to_vec());
+        let bytes = snapshot.bytes();
+        if bytes > MAX_CLIP_BYTES {
+            bail!("内容超出单条记录上限");
+        }
+        let digest = snapshot.digest();
+        let prepared = Prepared::from_snapshot(&snapshot);
+        let transaction = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let conflict: Option<(i64, bool, bool, bool)> = transaction
+            .query_row(
+                "SELECT id, favorite<>0, trim(note)<>'',
+                        EXISTS(SELECT 1 FROM collection_item WHERE history_id=history.id)
+                 FROM history WHERE digest=?1 AND id<>?2",
+                params![digest, id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let mut merged_unprotected = false;
+        let mut merged_protected = false;
+        if let Some((conflict_id, fav, has_note, in_group)) = conflict {
+            let protected = fav || has_note || in_group;
+            if protected && !replace_conflict {
+                return Ok(UpdateTextOutcome::Conflict {
+                    favorite: fav,
+                    has_note,
+                    in_group,
+                });
+            }
+            transaction.execute("DELETE FROM history WHERE id=?1", [conflict_id])?;
+            if protected {
+                merged_protected = true;
+            } else {
+                merged_unprotected = true;
+            }
+        }
+        transaction.execute(
+            "UPDATE history
+             SET digest=?2, kind='text', title=?3, preview=?4, searchable=?5,
+                 characters=?6, file_count=0, width=NULL, height=NULL, size=?7
+             WHERE id=?1",
+            params![
+                id,
+                digest,
+                prepared.title,
+                prepared.text_preview,
+                prepared.searchable,
+                prepared.characters as i64,
+                bytes as i64
+            ],
+        )?;
+        transaction.execute("DELETE FROM representation WHERE history_id=?1", [id])?;
+        transaction.execute("DELETE FROM thumbnail WHERE history_id=?1", [id])?;
+        let part = &snapshot.items[0][0];
+        let (payload, asset) = if part.data.len() >= EXTERNAL_ASSET_MIN {
+            let name = blake3::hash(&part.data).to_hex().to_string();
+            write_asset(&self.assets, &name, &part.data)?;
+            (None, Some(name))
+        } else {
+            (Some(part.data.as_slice()), None)
+        };
+        transaction.execute(
+            "INSERT INTO representation VALUES(?1,0,0,?2,?3,?4)",
+            params![id, part.format, payload, asset],
+        )?;
+        transaction.commit()?;
+        Ok(UpdateTextOutcome::Updated {
+            merged_unprotected,
+            merged_protected,
+        })
+    }
+
     pub fn promote(&self, id: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE history SET copied_at=?2, recent=1 WHERE id=?1",
@@ -1127,6 +1231,59 @@ mod tests {
         let survived = store.page("all", "预发", None)?;
         assert_eq!(survived.len(), 1);
         assert_eq!(survived[0].id, ip_id);
+        Ok(())
+    }
+
+    #[test]
+    fn unassign_and_update_text_handle_conflicts_cleanly() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let group = store.add_category("服务器")?;
+
+        let a = store.insert(&text("ssh root@10.0.0.1"))?;
+        let b_plain = store.insert(&text("ssh root@10.0.0.2"))?;
+        store.assign(&group, a)?;
+        store.set_note(a, "#预发 登录命令")?;
+
+        // Unassign removes membership without deleting history; re-assign restores it.
+        store.unassign(&group, a)?;
+        assert!(store.page(&group, "", None)?.is_empty());
+        assert_eq!(store.load(a)?.plain_text(), "ssh root@10.0.0.1");
+        store.assign(&group, a)?;
+        assert_eq!(store.page(&group, "", None)?.len(), 1);
+
+        // Editing A to match unprotected B automatically deletes B and preserves A's id/group/note.
+        assert_eq!(
+            store.update_text(a, "ssh root@10.0.0.2", false)?,
+            UpdateTextOutcome::Updated {
+                merged_unprotected: true,
+                merged_protected: false,
+            }
+        );
+        assert!(store.load(b_plain).is_err());
+        assert_eq!(store.load(a)?.plain_text(), "ssh root@10.0.0.2");
+        assert_eq!(store.page(&group, "预发", None)?[0].id, a);
+
+        // Editing A to match protected C returns Conflict until replace_conflict=true.
+        let c_fav = store.insert(&text("ssh root@10.0.0.3"))?;
+        store.favorite(c_fav, true)?;
+        assert_eq!(
+            store.update_text(a, "ssh root@10.0.0.3", false)?,
+            UpdateTextOutcome::Conflict {
+                favorite: true,
+                has_note: false,
+                in_group: false,
+            }
+        );
+        assert_eq!(
+            store.update_text(a, "ssh root@10.0.0.3", true)?,
+            UpdateTextOutcome::Updated {
+                merged_unprotected: false,
+                merged_protected: true,
+            }
+        );
+        assert!(store.load(c_fav).is_err());
+        assert_eq!(store.load(a)?.plain_text(), "ssh root@10.0.0.3");
         Ok(())
     }
 }

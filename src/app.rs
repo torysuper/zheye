@@ -45,6 +45,13 @@ struct TabHold {
     chord_used: bool,
 }
 
+struct ContentEditor {
+    id: i64,
+    text: String,
+    conflict: Option<String>,
+    focus: bool,
+}
+
 enum UpdateUiState {
     Idle {
         last_checked: Option<Instant>,
@@ -131,6 +138,8 @@ pub struct App {
     tab_hold: Option<TabHold>,
     editing_note: Option<(i64, String)>,
     focus_note: bool,
+    editing_content: Option<ContentEditor>,
+    undo_unassign: Option<(String, i64, Instant)>,
     moving_entry: Option<i64>,
     undo: Option<(String, Instant)>,
     scroll_epoch: u32,
@@ -222,6 +231,8 @@ impl App {
             tab_hold: None,
             editing_note: None,
             focus_note: false,
+            editing_content: None,
+            undo_unassign: None,
             moving_entry: None,
             undo: None,
             scroll_epoch: 0,
@@ -693,6 +704,55 @@ impl App {
                 }
                 Event::Page { .. } => {}
                 Event::Changed => self.refresh(false),
+                Event::LoadedForEdit(id, text) => {
+                    self.editing_content = Some(ContentEditor {
+                        id,
+                        text,
+                        conflict: None,
+                        focus: true,
+                    });
+                }
+                Event::TextUpdated {
+                    merged_unprotected,
+                    merged_protected,
+                    ..
+                } => {
+                    self.editing_content = None;
+                    self.notice = if merged_protected {
+                        "已更新内容并合并覆盖重复记录".into()
+                    } else if merged_unprotected {
+                        "已更新内容并清理重复历史".into()
+                    } else {
+                        "已更新内容".into()
+                    };
+                    self.focus_search = true;
+                    self.refresh(false);
+                }
+                Event::TextConflict {
+                    id,
+                    favorite,
+                    has_note,
+                    in_group,
+                } => {
+                    if let Some(editor) = &mut self.editing_content
+                        && editor.id == id
+                    {
+                        let mut reasons = Vec::new();
+                        if favorite {
+                            reasons.push("已收藏");
+                        }
+                        if in_group {
+                            reasons.push("在分组中");
+                        }
+                        if has_note {
+                            reasons.push("有备注");
+                        }
+                        editor.conflict = Some(format!(
+                            "已存在相同内容的记录（{}）",
+                            reasons.join("、")
+                        ));
+                    }
+                }
                 #[cfg(windows)]
                 Event::Paste(snapshot, opened) => {
                     if self.visible && self.opened == opened {
@@ -2381,8 +2441,15 @@ impl App {
         let mut start_edit_note: Option<(i64, String)> = None;
         let mut save_note: Option<(i64, String)> = None;
         let mut cancel_edit_note = false;
+        let mut edit_content_id: Option<i64> = None;
+        let mut unassign_id: Option<i64> = None;
         let mut show_next = false;
         let ime_composing = self.ime_composing;
+        let current_group_label = self
+            .categories
+            .iter()
+            .find(|c| c.id == self.category && !c.builtin)
+            .map(|c| c.label.clone());
         ScrollArea::horizontal()
             .id_salt(("history-cards", self.scroll_epoch))
             .max_height(CARD_HEIGHT + 10.0)
@@ -2446,9 +2513,17 @@ impl App {
                             editing_draft,
                             &mut self.focus_note,
                             ime_composing,
+                            current_group_label.as_deref(),
                         );
                         if let Some(action) = response.action {
                             assistant = Some((entry.id, action));
+                        }
+                        if response.edit_content {
+                            self.selection = Some(entry.id);
+                            edit_content_id = Some(entry.id);
+                        }
+                        if response.unassign {
+                            unassign_id = Some(entry.id);
                         }
                         if response.start_note_edit {
                             self.selection = Some(entry.id);
@@ -2527,6 +2602,174 @@ impl App {
         if let Some(id) = pin {
             self.send(Job::Pin(id));
         }
+        if let Some(id) = edit_content_id {
+            self.send(Job::LoadForEdit(id));
+        }
+        if let Some(id) = unassign_id
+            && let Some(label) = current_group_label
+        {
+            let group = self.category.clone();
+            self.undo_unassign = Some((group.clone(), id, Instant::now() + Duration::from_secs(10)));
+            self.send(Job::Unassign(group, id));
+            self.notice = format!(
+                "已从「{label}」移出，按 {} 撤销",
+                if cfg!(windows) { "Ctrl+Z" } else { "⌘Z" }
+            );
+        }
+    }
+
+    fn content_editor_modal(&mut self, ctx: &Context) {
+        let Some(editor) = self.editing_content.as_mut() else {
+            return;
+        };
+        let mut close = false;
+        let mut save: Option<(i64, String, bool)> = None;
+        let (cmd_enter, esc) = ctx.input(|input| {
+            (
+                input.modifiers.command && input.key_pressed(Key::Enter),
+                input.key_pressed(Key::Escape),
+            )
+        });
+        if esc {
+            close = true;
+        } else if cmd_enter && !editor.text.is_empty() {
+            save = Some((editor.id, editor.text.clone(), false));
+        }
+        let rect = ctx.content_rect();
+        let modal_w = (rect.width() - 48.0).clamp(320.0, 560.0);
+        let modal_h = (rect.height() - 32.0).clamp(180.0, 236.0);
+        egui::Area::new(Id::unique("content-editor-overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(rect.size(), Sense::click());
+                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(96));
+            });
+        egui::Area::new(Id::unique("content-editor-modal"))
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::card())
+                    .stroke(Stroke::new(1.0, theme::line()))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.set_min_height(modal_h);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("编辑内容").size(14.5).strong().color(theme::ink()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(if cfg!(windows) {
+                                        "Ctrl+Enter 保存 · Esc 取消"
+                                    } else {
+                                        "⌘Enter 保存 · Esc 取消"
+                                    })
+                                    .size(11.0)
+                                    .color(theme::muted()),
+                                );
+                            });
+                        });
+                        ui.add_space(8.0);
+                        let edit_h = if editor.conflict.is_some() {
+                            modal_h - 118.0
+                        } else {
+                            modal_h - 82.0
+                        }
+                        .max(76.0);
+                        ScrollArea::vertical()
+                            .id_salt("content-editor-scroll")
+                            .max_height(edit_h)
+                            .show(ui, |ui| {
+                                let resp = ui.add_sized(
+                                    vec2(ui.available_width(), edit_h),
+                                    TextEdit::multiline(&mut editor.text)
+                                        .id(Id::unique("content-editor-field"))
+                                        .font(FontId::proportional(13.5))
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if resp.changed() {
+                                    editor.conflict = None;
+                                }
+                                if editor.focus {
+                                    resp.request_focus();
+                                    editor.focus = false;
+                                }
+                            });
+                        if let Some(msg) = editor.conflict.clone() {
+                            ui.add_space(8.0);
+                            Frame::new()
+                                .fill(theme::selected())
+                                .corner_radius(6)
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(msg).size(12.0).color(theme::ink()),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.button("继续编辑").clicked() {
+                                                editor.conflict = None;
+                                                editor.focus = true;
+                                            }
+                                            if ui
+                                                .add(
+                                                    Button::new(
+                                                        RichText::new("合并覆盖对方")
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(theme::accent())
+                                                    .stroke(Stroke::NONE)
+                                                    .corner_radius(6),
+                                                )
+                                                .clicked()
+                                            {
+                                                save = Some((editor.id, editor.text.clone(), true));
+                                            }
+                                        });
+                                    });
+                                });
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let can_save = !editor.text.is_empty();
+                                if ui
+                                    .add_enabled(
+                                        can_save,
+                                        Button::new(
+                                            RichText::new("保存").color(Color32::WHITE),
+                                        )
+                                        .fill(theme::accent())
+                                        .stroke(Stroke::NONE)
+                                        .min_size(vec2(64.0, 26.0))
+                                        .corner_radius(6),
+                                    )
+                                    .clicked()
+                                {
+                                    save = Some((editor.id, editor.text.clone(), false));
+                                }
+                                if ui
+                                    .add(
+                                        Button::new("取消")
+                                            .min_size(vec2(64.0, 26.0))
+                                            .corner_radius(6),
+                                    )
+                                    .clicked()
+                                {
+                                    close = true;
+                                }
+                            });
+                        });
+                    });
+            });
+        if close {
+            self.editing_content = None;
+            self.focus_search = true;
+        } else if let Some((id, text, replace)) = save {
+            self.send(Job::UpdateText(id, text, replace));
+        }
     }
 
     fn footer(&mut self, ui: &mut Ui) {
@@ -2587,6 +2830,7 @@ impl eframe::App for App {
         }
         let editing_group = self.adding.is_some();
         let editing_note = self.editing_note.is_some();
+        let editing_content = self.editing_content.is_some();
         // Track Chinese/Japanese/Korean IME composition state early so Tab/Enter/Esc never interrupt composition.
         ctx.input(|input| {
             for event in &input.events {
@@ -2605,7 +2849,12 @@ impl eframe::App for App {
         });
         // Intercept Tab / Shift+Tab cycling and Tab + 1..9 direct group jump BEFORE viewer()
         // so egui never moves widget focus on Tab and never types chord digits into the search field.
-        if !self.settings_open && !editing_group && !editing_note && !self.ime_composing {
+        if !self.settings_open
+            && !editing_group
+            && !editing_note
+            && !editing_content
+            && !self.ime_composing
+        {
             let mut cycle_dir: Option<bool> = None;
             let mut jump_group: Option<usize> = None;
             ctx.input_mut(|input| {
@@ -2720,12 +2969,13 @@ impl eframe::App for App {
             self.tab_hold = None;
         }
         self.viewer(ui);
+        self.content_editor_modal(&ctx);
         self.native.render(&ctx);
         #[cfg(windows)]
         {
             self.child_viewport_alive = self.native.has_overlays();
         }
-        if editing_group || self.editing_note.is_some() {
+        if editing_group || self.editing_note.is_some() || self.editing_content.is_some() {
             if let Some((id, _)) = &self.editing_note
                 && !self.entries.iter().any(|e| e.id == *id)
             {
@@ -2755,6 +3005,25 @@ impl eframe::App for App {
             }
         }
         if !self.settings_open && !self.ime_composing {
+            if ctx.input(|input| input.modifiers.command && input.key_pressed(Key::Z))
+                && let Some((group, id, deadline)) = self.undo_unassign.clone()
+                && deadline > Instant::now()
+            {
+                self.undo_unassign = None;
+                self.send(Job::Assign(group, id));
+                self.notice = "已撤销移出分组".into();
+                return;
+            }
+            if ctx.input(|input| {
+                input.modifiers.command && input.modifiers.shift && input.key_pressed(Key::E)
+            }) && let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| Some(entry.id) == self.selection && entry.kind == Kind::Text)
+            {
+                self.send(Job::LoadForEdit(entry.id));
+                return;
+            }
             if ctx.input(|input| {
                 (input.modifiers.command && input.key_pressed(Key::E))
                     || input.key_pressed(Key::F2)
@@ -2989,6 +3258,8 @@ struct CardResponse {
     clear_note: bool,
     commit_note: bool,
     cancel_note: bool,
+    edit_content: bool,
+    unassign: bool,
 }
 
 fn tag_pill_colors(tag: &str, dark: bool) -> (Color32, Color32) {
@@ -3078,12 +3349,15 @@ fn card(
     editing_draft: Option<&mut String>,
     focus_note: &mut bool,
     ime_composing: bool,
+    custom_group_label: Option<&str>,
 ) -> CardResponse {
     let mut action = None;
     let mut start_note_edit = false;
     let mut clear_note = false;
     let mut commit_note = false;
     let mut cancel_note = false;
+    let mut edit_content = false;
+    let mut unassign = false;
     let (rect, response) =
         ui.allocate_exact_size(vec2(CARD_WIDTH, CARD_HEIGHT), Sense::click_and_drag());
     let paint = ui.painter_at(rect);
@@ -3581,6 +3855,24 @@ fn card(
             clear_note = true;
             ui.close();
         }
+        if entry.kind == Kind::Text {
+            let content_label = if cfg!(windows) {
+                "编辑内容\tCtrl+Shift+E"
+            } else {
+                "编辑内容\t⇧⌘E"
+            };
+            if ui.button(content_label).clicked() {
+                edit_content = true;
+                ui.close();
+            }
+        }
+        if let Some(group_label) = custom_group_label {
+            ui.separator();
+            if ui.button(format!("从「{group_label}」移出")).clicked() {
+                unassign = true;
+                ui.close();
+            }
+        }
     });
     CardResponse {
         body: response,
@@ -3595,6 +3887,8 @@ fn card(
         clear_note,
         commit_note,
         cancel_note,
+        edit_content,
+        unassign,
     }
 }
 fn number_setting(
@@ -5119,7 +5413,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                card(ui, &entry, true, None, None, 0, &ai, None, &mut focus, false);
+                card(ui, &entry, true, None, None, 0, &ai, None, &mut focus, false, None);
             },
         );
         frame.textures_delta.clear();
@@ -5159,6 +5453,7 @@ mod tests {
                         Some(&mut draft),
                         &mut focus_edit,
                         false,
+                        None,
                     );
                     committed = resp.commit_note;
                     cancelled = resp.cancel_note;

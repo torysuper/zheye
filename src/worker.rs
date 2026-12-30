@@ -37,8 +37,11 @@ pub enum Job {
     Undo(String),
     Reorder(Vec<String>),
     Assign(String, i64),
+    Unassign(String, i64),
     Favorite(i64, bool),
     Note(i64, String),
+    LoadForEdit(i64),
+    UpdateText(i64, String, bool),
 }
 
 pub enum Event {
@@ -51,6 +54,18 @@ pub enum Event {
     },
     Configured(Config, u64),
     Changed,
+    LoadedForEdit(i64, String),
+    TextUpdated {
+        id: i64,
+        merged_unprotected: bool,
+        merged_protected: bool,
+    },
+    TextConflict {
+        id: i64,
+        favorite: bool,
+        has_note: bool,
+        in_group: bool,
+    },
     Restore(Snapshot),
     #[cfg(windows)]
     Paste(Snapshot, Instant),
@@ -363,6 +378,10 @@ fn handle(store: &mut Store, job: Job) -> Result<Event> {
             store.assign(&group, id)?;
             Event::Changed
         }
+        Job::Unassign(group, id) => {
+            store.unassign(&group, id)?;
+            Event::Changed
+        }
         Job::Favorite(id, enabled) => {
             store.favorite(id, enabled)?;
             Event::Changed
@@ -370,6 +389,32 @@ fn handle(store: &mut Store, job: Job) -> Result<Event> {
         Job::Note(id, note) => {
             store.set_note(id, &note)?;
             Event::Changed
+        }
+        Job::LoadForEdit(id) => {
+            let text = store.load(id)?.plain_text();
+            Event::LoadedForEdit(id, text)
+        }
+        Job::UpdateText(id, text, replace_conflict) => {
+            match store.update_text(id, &text, replace_conflict)? {
+                crate::store::UpdateTextOutcome::Updated {
+                    merged_unprotected,
+                    merged_protected,
+                } => Event::TextUpdated {
+                    id,
+                    merged_unprotected,
+                    merged_protected,
+                },
+                crate::store::UpdateTextOutcome::Conflict {
+                    favorite,
+                    has_note,
+                    in_group,
+                } => Event::TextConflict {
+                    id,
+                    favorite,
+                    has_note,
+                    in_group,
+                },
+            }
         }
     })
 }
