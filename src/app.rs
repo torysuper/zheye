@@ -292,6 +292,7 @@ impl App {
             self.send(Job::Note(id, draft));
         }
         self.focus_note = false;
+        self.ime_composing = false;
         self.tab_hold = None;
         self.edit_tab = None;
         self.press = None;
@@ -2320,6 +2321,10 @@ impl App {
         if id == self.category {
             return;
         }
+        if let Some((note_id, draft)) = self.editing_note.take() {
+            self.send(Job::Note(note_id, draft));
+        }
+        self.focus_note = false;
         self.category = id;
         self.selection = None;
         self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
@@ -2721,6 +2726,12 @@ impl eframe::App for App {
             self.child_viewport_alive = self.native.has_overlays();
         }
         if editing_group || self.editing_note.is_some() {
+            if let Some((id, _)) = &self.editing_note
+                && !self.entries.iter().any(|e| e.id == *id)
+            {
+                self.editing_note = None;
+                self.focus_note = false;
+            }
             return;
         }
         let escape = ctx.input(|input| input.key_pressed(Key::Escape));
