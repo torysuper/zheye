@@ -311,6 +311,8 @@ impl App {
         self.once_focused = false;
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(visible));
         if visible {
+            #[cfg(target_os = "macos")]
+            self.native.remember_previous_app();
             #[cfg(windows)]
             {
                 self.root_waking_for_overlay = false;
@@ -3089,11 +3091,15 @@ impl eframe::App for App {
                 }
                 if enter && let Some(id) = self.selection {
                     self.send(Job::Restore(id));
+                    #[cfg(target_os = "macos")]
+                    self.native.paste_to_previous();
                 }
             } else if ctx.input(|input| input.key_pressed(Key::Enter))
                 && let Some(id) = self.selection
             {
                 self.send(Job::Restore(id));
+                #[cfg(target_os = "macos")]
+                self.native.paste_to_previous();
             }
         }
         if self.moving_entry.is_some() {

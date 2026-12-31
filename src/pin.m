@@ -992,11 +992,21 @@ static void pulse(ZPanel *p) {
             b.contentTintColor = hi ? ZAccent() : ZInk();
             b.target = self;
             b.action = NSSelectorFromString(spec[1]);
-            b.enabled = !_canvas.ocrBusy;
+            // Keep "退出" (tag 80) enabled even while Vision OCR is busy so users can always cancel.
+            b.enabled = !_canvas.ocrBusy || b.tag == 80;
             [v addSubview:b];
             rightX -= 6;
         }
-        info.frame = NSMakeRect(14, 9, MAX(80, rightX - 18), 18);
+        CGFloat infoX = 14;
+        if (_canvas.ocrBusy) {
+            NSProgressIndicator *spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(14, 11, 14, 14)];
+            spinner.style = NSProgressIndicatorStyleSpinning;
+            spinner.controlSize = NSControlSizeMini;
+            [spinner startAnimation:nil];
+            [v addSubview:spinner];
+            infoX = 34;
+        }
+        info.frame = NSMakeRect(infoX, 9, MAX(80, rightX - infoX - 4), 18);
         [v addSubview:info];
     } else if (showAI) {
         NSBox *sep = [NSBox new];

@@ -129,6 +129,7 @@ mod mac {
         fn zheye_install_app_menu();
         fn zheye_set_ocr_before_ai(enabled: bool);
         fn zheye_warmup_ocr();
+        fn zheye_remember_previous_app();
         fn zheye_paste_to_previous();
         fn zheye_ai_config(config: *const NativeAiConfig, key: *const c_char);
         fn zheye_models(ticket: u64, endpoint: *const c_char, key: *const c_char, messages: bool);
@@ -219,6 +220,9 @@ mod mac {
         pub fn set_experimental_oneocr(&self, _: bool) {}
         pub fn set_experimental_ocr_before_ai(&self, enabled: bool) {
             unsafe { zheye_set_ocr_before_ai(enabled) }
+        }
+        pub fn remember_previous_app(&self) {
+            unsafe { zheye_remember_previous_app() }
         }
         pub fn paste_to_previous(&self) {
             unsafe { zheye_paste_to_previous() }

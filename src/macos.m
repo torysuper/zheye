@@ -78,16 +78,35 @@ void zheye_request_post_event_access(void) {
     CGRequestPostEventAccess();
 }
 
+static NSRunningApplication *zheyePreviousApp = nil;
+
+void zheye_remember_previous_app(void) {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (front && front.processIdentifier != NSProcessInfo.processInfo.processIdentifier) {
+        zheyePreviousApp = front;
+    }
+}
+
 void zheye_paste_to_previous(void) {
     static BOOL prompted = NO;
     if (!CGPreflightPostEventAccess()) {
         if (!prompted) {
             prompted = YES;
             CGRequestPostEventAccess();
+            NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+            if (url) {
+                [NSWorkspace.sharedWorkspace openURL:url];
+            }
         }
         return;
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90 * NSEC_PER_MSEC)),
+    NSRunningApplication *target = zheyePreviousApp;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (target && !target.terminated) {
+            [target activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+        }
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(140 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
                        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
                        CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, true); // V
@@ -107,20 +126,39 @@ void zheye_paste_to_previous(void) {
 void zheye_warmup_ocr(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
-                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-                CGContextRef ctx = CGBitmapContextCreate(NULL, 64, 64, 8, 256, cs,
-                                                         (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
-                CGColorSpaceRelease(cs);
-                if (!ctx) return;
-                CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
-                CGContextFillRect(ctx, CGRectMake(0, 0, 64, 64));
-                CGImageRef img = CGBitmapContextCreateImage(ctx);
-                CGContextRelease(ctx);
+                // Draw real CJK + Latin text so Vision actually warms up its full
+                // recognition graph rather than short-circuiting on a blank square.
+                NSInteger w = 256, h = 64;
+                NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+                                                                                pixelsWide:w
+                                                                                pixelsHigh:h
+                                                                             bitsPerSample:8
+                                                                           samplesPerPixel:4
+                                                                                  hasAlpha:YES
+                                                                                  isPlanar:NO
+                                                                            colorSpaceName:NSDeviceRGBColorSpace
+                                                                               bytesPerRow:0
+                                                                              bitsPerPixel:0];
+                if (!rep) return;
+                [NSGraphicsContext saveGraphicsState];
+                NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+                CGContextRef ctx = gc.CGContext;
+                CGContextTranslateCTM(ctx, 0, h);
+                CGContextScaleCTM(ctx, 1, -1);
+                NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:YES];
+                [NSColor.whiteColor setFill];
+                NSRectFill(NSMakeRect(0, 0, w, h));
+                [@"折页 Aa 123" drawAtPoint:NSMakePoint(16, 16)
+                             withAttributes:@{
+                                 NSFontAttributeName : [NSFont systemFontOfSize:28 weight:NSFontWeightRegular],
+                                 NSForegroundColorAttributeName : NSColor.blackColor
+                             }];
+                [NSGraphicsContext restoreGraphicsState];
+                CGImageRef img = rep.CGImage;
                 if (!img) return;
-                (void)ZRecognizeText(img);
-                CGImageRelease(img);
+                (void)ZRecognizeBlocks(img);
             }
         });
     });

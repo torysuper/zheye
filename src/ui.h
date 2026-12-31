@@ -98,6 +98,7 @@ NSArray<ZOCRBlock *> *ZRecognizeBlocks(CGImageRef image);
 void zheye_set_ocr_before_ai(bool enabled);
 void zheye_warmup_ocr(void);
 NSString *ZRecognizeText(CGImageRef image);
+void zheye_remember_previous_app(void);
 void zheye_paste_to_previous(void);
 bool zheye_post_event_access(void);
 void zheye_request_post_event_access(void);
